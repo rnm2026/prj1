@@ -920,15 +920,154 @@ def pdf_to_docx(
 
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# DOCX -> XLSX  /  PDF -> XLSX
+# --------------------------------------------------------------------------
+
+
+def docx_to_xlsx(
+    source: Path,
+    output: Path | None = None,
+    *,
+    sanitize: bool = True,
+    sheet_per_table: bool = False,
+    timeout: int = 120,
+) -> ConversionResult:
+    """Экспортирует .docx напрямую в .xlsx (через DocModel + openpyxl)."""
+    source = _check_input(source)
+    if source.suffix.lower() != ".docx":
+        raise ConversionError(
+            f"Формат {source.suffix or '(без расширения)'} не поддерживается для "
+            "экспорта в Excel. Ожидается .docx или .pdf."
+        )
+    output = Path(output) if output else safe_output_path(source, ".xlsx")
+    warnings: list[str] = []
+    started = time.monotonic()
+
+    with tempfile.TemporaryDirectory(prefix="pdfconv_") as tmp:
+        tmp_path = Path(tmp)
+        work_src = tmp_path / "input.docx"
+        if sanitize:
+            warnings += sanitize_docx(source, work_src)
+        else:
+            shutil.copy2(source, work_src)
+
+        produced = tmp_path / "output.xlsx"
+        try:
+            warnings += render_worker.render_docx_to_xlsx_isolated(
+                work_src,
+                produced,
+                sheet_per_table=sheet_per_table,
+                timeout=timeout,
+            )
+        except TimeoutError as exc:
+            raise ConversionError(str(exc)) from None
+        except RuntimeError as exc:
+            raise ConversionError(
+                f"Не удалось конвертировать документ в Excel: {exc}"
+            ) from None
+
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(produced), str(output))
+
+    return ConversionResult(
+        source=source,
+        output=output,
+        backend="colibri-render (openpyxl)",
+        duration_s=time.monotonic() - started,
+        warnings=warnings,
+    )
+
+
+def pdf_to_xlsx(
+    source: Path,
+    output: Path | None = None,
+    *,
+    ocr: str = "auto",
+    ocr_lang: str = "rus+eng",
+    pages: tuple[int, int] | None = None,
+    sheet_per_table: bool = False,
+    sanitize: bool = True,
+    timeout: int = 600,
+) -> ConversionResult:
+    """Конвертирует PDF в Excel (.xlsx) через внутренний DOCX -> DocModel -> openpyxl."""
+    source = _check_input(source)
+    if source.suffix.lower() != ".pdf":
+        raise ConversionError(
+            f"Формат {source.suffix or '(без расширения)'} не поддерживается для PDF → XLSX."
+        )
+    output = Path(output) if output else safe_output_path(source, ".xlsx")
+    started = time.monotonic()
+    warnings: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="pdfconv_") as tmp:
+        inter_docx = Path(tmp) / "intermediate.docx"
+        step1 = pdf_to_docx(
+            source,
+            inter_docx,
+            ocr=ocr,
+            ocr_lang=ocr_lang,
+            pages=pages,
+            timeout=timeout,
+        )
+        warnings += step1.warnings
+        step2 = docx_to_xlsx(
+            inter_docx,
+            output,
+            sanitize=sanitize,
+            sheet_per_table=sheet_per_table,
+            timeout=min(timeout, 180),
+        )
+        warnings += step2.warnings
+
+    return ConversionResult(
+        source=source,
+        output=output,
+        backend=f"{step1.backend} → openpyxl",
+        duration_s=time.monotonic() - started,
+        warnings=warnings,
+        ocr_applied=step1.ocr_applied,
+    )
+
+
+# --------------------------------------------------------------------------
+
 SUPPORTED_INPUT = {".docx", ".pdf"}
+SUPPORTED_OUTPUT = {".pdf", ".docx", ".xlsx"}
 
 
-def convert(source: Path, output: Path | None = None, **kwargs) -> ConversionResult:
-    """Aiguillage sur l'extension source."""
+def convert(
+    source: Path,
+    output: Path | None = None,
+    *,
+    output_format: str | None = None,
+    **kwargs,
+) -> ConversionResult:
+    """Маршрутизация по исходному расширению и желаемому целевому формату."""
     ext = Path(source).suffix.lower()
+    target_fmt = (output_format or "").lower().lstrip(".")
+    if not target_fmt and output is not None:
+        out_ext = Path(output).suffix.lower().lstrip(".")
+        if out_ext in ("xlsx", "pdf", "docx"):
+            target_fmt = out_ext
+
     if ext == ".pdf":
+        if target_fmt == "xlsx":
+            return pdf_to_xlsx(source, output, **kwargs)
+        kwargs.pop("sheet_per_table", None)
+        kwargs.pop("sanitize", None)
         return pdf_to_docx(source, output, **kwargs)
-    if ext in SUPPORTED_INPUT:
+    if ext == ".docx":
+        if target_fmt == "xlsx":
+            kwargs.pop("pdfa", None)
+            kwargs.pop("ocr", None)
+            kwargs.pop("ocr_lang", None)
+            kwargs.pop("pages", None)
+            return docx_to_xlsx(source, output, **kwargs)
+        kwargs.pop("sheet_per_table", None)
+        kwargs.pop("ocr", None)
+        kwargs.pop("ocr_lang", None)
+        kwargs.pop("pages", None)
         return docx_to_pdf(source, output, **kwargs)
     raise ConversionError(
         f"Format non pris en charge : {ext or '(sans extension)'}. "

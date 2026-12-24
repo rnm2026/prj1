@@ -1,0 +1,2409 @@
+diff --git a/app.py b/app.py
+index 0b44255..b770a0a 100644
+--- a/app.py
++++ b/app.py
+@@ -69,8 +69,8 @@ def _install_excepthook(log_path: Path) -> None:
+             from PySide6.QtWidgets import QApplication, QMessageBox
+             if QApplication.instance() is not None:
+                 QMessageBox.critical(
+-                    None, "colibri-converter — erreur inattendue",
+-                    f"{exc_type.__name__} : {exc_value}\n\nDétails : {log_path}",
++                    None, "Colibri Converter — непредвиденная ошибка",
++                    f"{exc_type.__name__}: {exc_value}\n\nПодробности: {log_path}",
+                 )
+         except Exception as gui_exc:
+             # Dernier recours : si meme l'affichage de l'erreur echoue (ex.
+@@ -95,8 +95,8 @@ def main() -> int:
+         # print() y lèverait AttributeError et masquerait la cause réelle.
+         if sys.stderr is not None:
+             print(
+-                "Interface graphique indisponible (PySide6 absent).\n"
+-                "Utilisez la ligne de commande : python -m colibri_converter.cli <fichier>",
++                "Графический интерфейс недоступен (не найден PySide6).\n"
++                "Используйте командную строку: python -m colibri_converter.cli <файл>",
+                 file=sys.stderr,
+             )
+         return 3
+diff --git a/colibri-converter.spec b/colibri-converter.spec
+index b608a39..b075743 100644
+--- a/colibri-converter.spec
++++ b/colibri-converter.spec
+@@ -29,6 +29,7 @@ block_cipher = None
+ # Idem pour pdf2docx lui-même, qui charge certains sous-modules dynamiquement.
+ _np_datas, _np_binaries, _np_hidden = collect_all("numpy")
+ _p2d_datas, _p2d_binaries, _p2d_hidden = collect_all("pdf2docx")
++_xl_datas, _xl_binaries, _xl_hidden = collect_all("openpyxl")
+ 
+ # Résolu explicitement en Python plutôt que via un motif glob confié à
+ # PyInstaller : ça garantit que chaque police manquante ferait échouer le
+@@ -74,15 +75,16 @@ EXCLUDES = [
+ a = Analysis(
+     ["app.py"],
+     pathex=[],
+-    binaries=_np_binaries + _p2d_binaries,
+-    datas=FONT_DATAS + _np_datas + _p2d_datas,
++    binaries=_np_binaries + _p2d_binaries + _xl_binaries,
++    datas=FONT_DATAS + _np_datas + _p2d_datas + _xl_datas,
+     # binaries : extensions C de numpy/pdf2docx, indispensables au runtime figé
+     hiddenimports=[
+         "colibri_converter.engine", "colibri_converter.gui",
+         "colibri_converter.validate", "colibri_converter.cli",
+         "colibri_converter.branding", "colibri_converter.paths",
+         "colibri_converter.render", "colibri_converter.render.ooxml_parser",
+-        "colibri_converter.render.pdf_writer", "colibri_converter.render.worker",
++        "colibri_converter.render.pdf_writer", "colibri_converter.render.xlsx_writer",
++        "colibri_converter.render.worker",
+         "colibri_converter.render.font_resolver", "colibri_converter.render.image_extractor",
+         "colibri_converter.render.isolation", "colibri_converter.render.model",
+         "PySide6.QtSvg",         # rendu du logo : non détecté automatiquement
+@@ -90,7 +92,8 @@ a = Analysis(
+         "reportlab.pdfbase.pdfmetrics", "reportlab.pdfbase.ttfonts",
+         "reportlab.platypus", "PIL", "PIL.Image",
+         "multiprocessing.spawn",  # les workers isolés utilisent le mode spawn
+-    ] + _np_hidden + _p2d_hidden,
++        "openpyxl", "et_xmlfile",
++    ] + _np_hidden + _p2d_hidden + _xl_hidden,
+     hookspath=[],
+     runtime_hooks=[],
+     excludes=EXCLUDES,
+diff --git a/colibri_converter/__init__.py b/colibri_converter/__init__.py
+index b940643..e8b9a4d 100644
+--- a/colibri_converter/__init__.py
++++ b/colibri_converter/__init__.py
+@@ -1,11 +1,27 @@
+-"""colibri-converter — conversion souveraine DOCX <-> PDF, hors-ligne et auditable."""
++"""colibri-converter — локальная конвертация DOCX <-> PDF и экспорт в Excel (.xlsx)."""
++
+ __version__ = "0.4.1"
+ 
+-from .engine import convert, docx_to_pdf, pdf_to_docx, ConversionError, ConversionResult
+-from .validate import audit, roundtrip_audit, FidelityReport
++from .engine import (
++    ConversionError,
++    ConversionResult,
++    convert,
++    docx_to_pdf,
++    docx_to_xlsx,
++    pdf_to_docx,
++    pdf_to_xlsx,
++)
++from .validate import FidelityReport, audit, roundtrip_audit
+ 
+ __all__ = [
+-    "convert", "docx_to_pdf", "pdf_to_docx",
+-    "ConversionError", "ConversionResult",
+-    "audit", "roundtrip_audit", "FidelityReport",
++    "convert",
++    "docx_to_pdf",
++    "docx_to_xlsx",
++    "pdf_to_docx",
++    "pdf_to_xlsx",
++    "ConversionError",
++    "ConversionResult",
++    "audit",
++    "roundtrip_audit",
++    "FidelityReport",
+ ]
+diff --git a/colibri_converter/branding.py b/colibri_converter/branding.py
+index 01773fb..d2571c6 100644
+--- a/colibri_converter/branding.py
++++ b/colibri_converter/branding.py
+@@ -44,7 +44,7 @@ OK_INK = "#3E8F7C"
+ ERR_INK = "#C87A8E"
+ 
+ APP_NAME = "Colibri Converter"
+-TAGLINE = "Word ↔ PDF, sans quitter votre ordinateur"
++TAGLINE = "Word ↔ PDF и Excel (.xlsx) — полностью локально"
+ 
+ 
+ # --------------------------------------------------------------------------
+diff --git a/colibri_converter/cli.py b/colibri_converter/cli.py
+index 79e1e16..ce9d57d 100644
+--- a/colibri_converter/cli.py
++++ b/colibri_converter/cli.py
+@@ -1,13 +1,13 @@
+-"""colibri_converter.cli — interface ligne de commande (scriptable, CI-friendly)."""
++"""Интерфейс командной строки для пакетной конвертации."""
+ 
+ from __future__ import annotations
+ 
+ import argparse
+ import logging
+-import multiprocessing
+ import sys
+ from pathlib import Path
+ 
++from . import __version__
+ from .engine import SUPPORTED_INPUT, ConversionError, convert, safe_output_path
+ from .validate import audit
+ 
+@@ -15,26 +15,76 @@ from .validate import audit
+ def build_parser() -> argparse.ArgumentParser:
+     p = argparse.ArgumentParser(
+         prog="colibri-converter",
+-        description="Conversion souveraine DOCX <-> PDF, 100%% hors-ligne.",
++        description="Локальная конвертация DOCX ↔ PDF и экспорт в Excel (.xlsx).",
+     )
+-    p.add_argument("inputs", nargs="+", type=Path, help="Fichiers ou dossiers à convertir")
+-    p.add_argument("-o", "--outdir", type=Path, default=Path.cwd(), help="Dossier de sortie")
++    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
++    p.add_argument("inputs", nargs="+", type=Path, help="Файлы или папки для конвертации")
+     p.add_argument(
+-        "--pdfa", action="store_true",
+-        help="Mode archivage best-effort (polices embarquées, transparence "
+-             "aplatie) — pas une conformité PDF/A ISO 19005 vérifiée",
++        "-o",
++        "--outdir",
++        type=Path,
++        default=Path.cwd(),
++        help="Папка для сохранения результатов",
+     )
+-    p.add_argument("--ocr", choices=("auto", "always", "never"), default="auto")
+-    p.add_argument("--ocr-lang", default="fra+eng")
+-    p.add_argument("--no-sanitize", action="store_true",
+-                   help="Ne pas retirer macros/OLE du DOCX source (déconseillé)")
+-    p.add_argument("--audit", action="store_true", help="Contrôle de fidélité après conversion")
+-    p.add_argument("--fail-under", type=float, default=None, metavar="RATIO",
+-                   help="Code retour non nul si la fidélité est sous ce seuil (ex: 0.95)")
+-    p.add_argument("--overwrite", action="store_true",
+-                   help="Écraser les fichiers de sortie existants")
+-    p.add_argument("-j", "--jobs", type=int, default=1, help="Conversions en parallèle")
+-    p.add_argument("-v", "--verbose", action="store_true")
++    p.add_argument(
++        "-t",
++        "--to",
++        dest="output_format",
++        choices=("auto", "pdf", "docx", "xlsx"),
++        default="auto",
++        help="Целевой формат (по умолчанию auto: PDF↔DOCX; xlsx — экспорт в Excel)",
++    )
++    p.add_argument(
++        "--sheet-per-table",
++        action="store_true",
++        help="При экспорте в Excel создавать отдельный лист для каждой таблицы",
++    )
++    p.add_argument(
++        "--pdfa",
++        action="store_true",
++        help="Режим архивирования best-effort (встроенные шрифты, без проверки ISO 19005)",
++    )
++    p.add_argument(
++        "--ocr",
++        choices=("auto", "always", "never"),
++        default="auto",
++        help="Режим OCR для отсканированных PDF",
++    )
++    p.add_argument(
++        "--ocr-lang",
++        default="rus+eng",
++        help="Языки OCR (по умолчанию rus+eng)",
++    )
++    p.add_argument(
++        "--no-sanitize",
++        action="store_true",
++        help="Не удалять макросы/OLE из исходного DOCX (не рекомендуется)",
++    )
++    p.add_argument(
++        "--audit",
++        action="store_true",
++        help="Проверка точности после конвертации",
++    )
++    p.add_argument(
++        "--fail-under",
++        type=float,
++        default=None,
++        metavar="RATIO",
++        help="Ненулевой код возврата, если точность ниже порога (например: 0.95)",
++    )
++    p.add_argument(
++        "--overwrite",
++        action="store_true",
++        help="Перезаписывать существующие выходные файлы",
++    )
++    p.add_argument(
++        "-j",
++        "--jobs",
++        type=int,
++        default=1,
++        help="Количество параллельных задач",
++    )
++    p.add_argument("-v", "--verbose", action="store_true", help="Подробный вывод")
+     return p
+ 
+ 
+@@ -50,49 +100,54 @@ def _collect(inputs: list[Path]) -> list[Path]:
+                 if found.is_file() and found.suffix.lower() in exts:
+                     files.append(found)
+                     if len(files) >= MAX_BATCH:
+-                        print(f"[!] Limite de {MAX_BATCH} fichiers atteinte.",
+-                              file=sys.stderr)
++                        print(f"[!] Достигнут лимит в {MAX_BATCH} файлов.", file=sys.stderr)
+                         return sorted(files)
+         elif item.is_file():
+             files.append(item)
+         else:
+-            print(f"[!] Introuvable : {item}", file=sys.stderr)
++            print(f"[!] Не найдено: {item}", file=sys.stderr)
+     return sorted(set(files))
+ 
+ 
+-def _target(src: Path, outdir: Path, overwrite: bool) -> Path:
+-    ext = ".docx" if src.suffix.lower() == ".pdf" else ".pdf"
++def _target(src: Path, outdir: Path, overwrite: bool, output_format: str) -> Path:
++    if output_format == "xlsx":
++        ext = ".xlsx"
++    elif output_format == "pdf":
++        ext = ".pdf"
++    elif output_format == "docx":
++        ext = ".docx"
++    else:
++        ext = ".docx" if src.suffix.lower() == ".pdf" else ".pdf"
+     if overwrite:
+         return outdir / (src.stem + ext)
+-    # Par défaut, jamais d'écrasement : même règle que l'interface graphique.
+     return safe_output_path(src, ext, outdir)
+ 
+ 
+ def _one(src: Path, args) -> tuple[Path, bool, str]:
+-    dst = _target(src, args.outdir, args.overwrite)
++    dst = _target(src, args.outdir, args.overwrite, args.output_format)
+     try:
+-        kwargs = {}
++        kwargs: dict = {}
++        if args.output_format == "xlsx":
++            kwargs["output_format"] = "xlsx"
++            kwargs["sheet_per_table"] = args.sheet_per_table
+         if src.suffix.lower() == ".pdf":
+             kwargs.update(ocr=args.ocr, ocr_lang=args.ocr_lang)
+         else:
+             kwargs.update(pdfa=args.pdfa, sanitize=not args.no_sanitize)
+ 
+         result = convert(src, dst, **kwargs)
+-        lines = [f"OK  {src.name} -> {dst.name}  ({result.duration_s:.1f}s, {result.backend})"]
++        lines = [f"OK  {src.name} -> {dst.name}  ({result.duration_s:.1f} с, {result.backend})"]
+         lines += [f"    [!] {w}" for w in result.warnings]
+-
+-        if args.audit:
++        if args.audit and dst.suffix.lower() != ".xlsx":
+             report = audit(src, dst)
+             lines.append("    " + report.summary().replace("\n", "\n    "))
+             if args.fail_under is not None:
+                 score = report.text_similarity or 0.0
+                 if score < args.fail_under:
+                     return dst, False, "\n".join(lines)
+-
+         return dst, True, "\n".join(lines)
+-
+     except ConversionError as exc:
+-        return dst, False, f"KO  {src.name} : {exc}"
++        return dst, False, f"ОШИБКА  {src.name}: {exc}"
+ 
+ 
+ def main(argv: list[str] | None = None) -> int:
+@@ -101,18 +156,17 @@ def main(argv: list[str] | None = None) -> int:
+         level=logging.DEBUG if args.verbose else logging.WARNING,
+         format="%(levelname)s %(name)s: %(message)s",
+     )
+-
+-    args.jobs = max(1, min(args.jobs, 16))  # 0 ou négatif ferait échouer le pool
++    args.jobs = max(1, min(args.jobs, 16))
+     files = _collect(args.inputs)
+     if not files:
+-        print("Aucun fichier convertible.", file=sys.stderr)
++        print("Нет файлов для конвертации.", file=sys.stderr)
+         return 2
+-
+     args.outdir.mkdir(parents=True, exist_ok=True)
+-    failures = 0
+ 
++    failures = 0
+     if args.jobs > 1:
+         from concurrent.futures import ProcessPoolExecutor
++
+         with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+             for _, ok, msg in pool.map(_one, files, [args] * len(files)):
+                 print(msg)
+@@ -123,14 +177,12 @@ def main(argv: list[str] | None = None) -> int:
+             print(msg)
+             failures += not ok
+ 
+-    print(f"\n{len(files) - failures}/{len(files)} conversion(s) réussie(s).")
++    print(f"\nУспешно: {len(files) - failures}/{len(files)}.")
+     return 1 if failures else 0
+ 
+ 
+ if __name__ == "__main__":
+-    # Voir le commentaire équivalent dans app.py : le wrapper haut niveau
+-    # multiprocessing.freeze_support() est un no-op hors Windows, on appelle
+-    # donc la version bas niveau qui fonctionne sur toutes les plateformes.
+     import multiprocessing.spawn
+-    multiprocessing.spawn.freeze_support()  # obligatoire pour les builds PyInstaller
++
++    multiprocessing.spawn.freeze_support()
+     sys.exit(main())
+diff --git a/colibri_converter/engine.py b/colibri_converter/engine.py
+index 8e98300..b35b6de 100644
+--- a/colibri_converter/engine.py
++++ b/colibri_converter/engine.py
+@@ -918,17 +918,156 @@ def pdf_to_docx(
+     )
+ 
+ 
++# --------------------------------------------------------------------------
++
++# --------------------------------------------------------------------------
++# DOCX -> XLSX  /  PDF -> XLSX
++# --------------------------------------------------------------------------
++
++
++def docx_to_xlsx(
++    source: Path,
++    output: Path | None = None,
++    *,
++    sanitize: bool = True,
++    sheet_per_table: bool = False,
++    timeout: int = 120,
++) -> ConversionResult:
++    """Экспортирует .docx напрямую в .xlsx (через DocModel + openpyxl)."""
++    source = _check_input(source)
++    if source.suffix.lower() != ".docx":
++        raise ConversionError(
++            f"Формат {source.suffix or '(без расширения)'} не поддерживается для "
++            "экспорта в Excel. Ожидается .docx или .pdf."
++        )
++    output = Path(output) if output else safe_output_path(source, ".xlsx")
++    warnings: list[str] = []
++    started = time.monotonic()
++
++    with tempfile.TemporaryDirectory(prefix="pdfconv_") as tmp:
++        tmp_path = Path(tmp)
++        work_src = tmp_path / "input.docx"
++        if sanitize:
++            warnings += sanitize_docx(source, work_src)
++        else:
++            shutil.copy2(source, work_src)
++
++        produced = tmp_path / "output.xlsx"
++        try:
++            warnings += render_worker.render_docx_to_xlsx_isolated(
++                work_src,
++                produced,
++                sheet_per_table=sheet_per_table,
++                timeout=timeout,
++            )
++        except TimeoutError as exc:
++            raise ConversionError(str(exc)) from None
++        except RuntimeError as exc:
++            raise ConversionError(
++                f"Не удалось конвертировать документ в Excel: {exc}"
++            ) from None
++
++        output.parent.mkdir(parents=True, exist_ok=True)
++        shutil.move(str(produced), str(output))
++
++    return ConversionResult(
++        source=source,
++        output=output,
++        backend="colibri-render (openpyxl)",
++        duration_s=time.monotonic() - started,
++        warnings=warnings,
++    )
++
++
++def pdf_to_xlsx(
++    source: Path,
++    output: Path | None = None,
++    *,
++    ocr: str = "auto",
++    ocr_lang: str = "rus+eng",
++    pages: tuple[int, int] | None = None,
++    sheet_per_table: bool = False,
++    sanitize: bool = True,
++    timeout: int = 600,
++) -> ConversionResult:
++    """Конвертирует PDF в Excel (.xlsx) через внутренний DOCX -> DocModel -> openpyxl."""
++    source = _check_input(source)
++    if source.suffix.lower() != ".pdf":
++        raise ConversionError(
++            f"Формат {source.suffix or '(без расширения)'} не поддерживается для PDF → XLSX."
++        )
++    output = Path(output) if output else safe_output_path(source, ".xlsx")
++    started = time.monotonic()
++    warnings: list[str] = []
++
++    with tempfile.TemporaryDirectory(prefix="pdfconv_") as tmp:
++        inter_docx = Path(tmp) / "intermediate.docx"
++        step1 = pdf_to_docx(
++            source,
++            inter_docx,
++            ocr=ocr,
++            ocr_lang=ocr_lang,
++            pages=pages,
++            timeout=timeout,
++        )
++        warnings += step1.warnings
++        step2 = docx_to_xlsx(
++            inter_docx,
++            output,
++            sanitize=sanitize,
++            sheet_per_table=sheet_per_table,
++            timeout=min(timeout, 180),
++        )
++        warnings += step2.warnings
++
++    return ConversionResult(
++        source=source,
++        output=output,
++        backend=f"{step1.backend} → openpyxl",
++        duration_s=time.monotonic() - started,
++        warnings=warnings,
++        ocr_applied=step1.ocr_applied,
++    )
++
++
+ # --------------------------------------------------------------------------
+ 
+ SUPPORTED_INPUT = {".docx", ".pdf"}
++SUPPORTED_OUTPUT = {".pdf", ".docx", ".xlsx"}
+ 
+ 
+-def convert(source: Path, output: Path | None = None, **kwargs) -> ConversionResult:
+-    """Aiguillage sur l'extension source."""
++def convert(
++    source: Path,
++    output: Path | None = None,
++    *,
++    output_format: str | None = None,
++    **kwargs,
++) -> ConversionResult:
++    """Маршрутизация по исходному расширению и желаемому целевому формату."""
+     ext = Path(source).suffix.lower()
++    target_fmt = (output_format or "").lower().lstrip(".")
++    if not target_fmt and output is not None:
++        out_ext = Path(output).suffix.lower().lstrip(".")
++        if out_ext in ("xlsx", "pdf", "docx"):
++            target_fmt = out_ext
++
+     if ext == ".pdf":
++        if target_fmt == "xlsx":
++            return pdf_to_xlsx(source, output, **kwargs)
++        kwargs.pop("sheet_per_table", None)
++        kwargs.pop("sanitize", None)
+         return pdf_to_docx(source, output, **kwargs)
+-    if ext in SUPPORTED_INPUT:
++    if ext == ".docx":
++        if target_fmt == "xlsx":
++            kwargs.pop("pdfa", None)
++            kwargs.pop("ocr", None)
++            kwargs.pop("ocr_lang", None)
++            kwargs.pop("pages", None)
++            return docx_to_xlsx(source, output, **kwargs)
++        kwargs.pop("sheet_per_table", None)
++        kwargs.pop("ocr", None)
++        kwargs.pop("ocr_lang", None)
++        kwargs.pop("pages", None)
+         return docx_to_pdf(source, output, **kwargs)
+     raise ConversionError(
+         f"Format non pris en charge : {ext or '(sans extension)'}. "
+diff --git a/colibri_converter/gui.py b/colibri_converter/gui.py
+index 435325f..a4f72b4 100644
+--- a/colibri_converter/gui.py
++++ b/colibri_converter/gui.py
+@@ -1,4 +1,4 @@
+-"""Interface graphique : glisser-déposer, conversion, résultat."""
++"""Графический интерфейс: перетаскивание файлов, выбор формата (PDF/Word/Excel), результат."""
+ 
+ from __future__ import annotations
+ 
+@@ -10,27 +10,41 @@ import sys
+ from pathlib import Path
+ 
+ from PySide6.QtCore import (
+-    QByteArray, QObject, QSize, QThread, QTimer, Qt, Signal,
++    QByteArray,
++    QObject,
++    QSize,
++    Qt,
++    QThread,
++    QTimer,
++    Signal,
+ )
+ from PySide6.QtGui import QFont, QIcon, QPainter, QPixmap
+ from PySide6.QtSvg import QSvgRenderer
+ from PySide6.QtWidgets import (
+-    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
+-    QProgressBar, QPushButton, QTextEdit, QVBoxLayout, QWidget,
++    QApplication,
++    QCheckBox,
++    QComboBox,
++    QFileDialog,
++    QFrame,
++    QHBoxLayout,
++    QLabel,
++    QMessageBox,
++    QProgressBar,
++    QPushButton,
++    QTextEdit,
++    QVBoxLayout,
++    QWidget,
+ )
+ 
+-from . import __version__, branding as B
++from . import __version__
++from . import branding as B
+ from .engine import SUPPORTED_INPUT, ConversionError, convert
+ 
+ log = logging.getLogger("colibri_converter.gui")
+ 
+ 
+ def svg_pixmap(svg: str, size: int, ratio: float = 1.0) -> QPixmap:
+-    """
+-    Rastérise un SVG à la densité réelle de l'écran.
+-    Rendre à `size` puis laisser Qt agrandir donnerait un logo flou sur un
+-    écran HiDPI : on rend directement à la taille physique.
+-    """
++    """Рендерит SVG с учётом плотности пикселей экрана (HiDPI)."""
+     physical = max(1, int(size * ratio))
+     pixmap = QPixmap(physical, physical)
+     pixmap.fill(Qt.GlobalColor.transparent)
+@@ -39,7 +53,7 @@ def svg_pixmap(svg: str, size: int, ratio: float = 1.0) -> QPixmap:
+         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+         QSvgRenderer(QByteArray(svg.encode())).render(painter)
+     finally:
+-        painter.end()  # sans ça le QPixmap reste verrouillé et Qt avertit
++        painter.end()
+     pixmap.setDevicePixelRatio(ratio)
+     return pixmap
+ 
+@@ -48,7 +62,7 @@ _ICON_CACHE: QIcon | None = None
+ 
+ 
+ def app_icon() -> QIcon:
+-    """Icône multi-tailles, construite une seule fois par session."""
++    """Мультиразмерная иконка приложения (кэшируется на сессию)."""
+     global _ICON_CACHE
+     if _ICON_CACHE is None:
+         icon = QIcon()
+@@ -65,7 +79,20 @@ QLabel#title {{ color: {B.INK}; font-size: 21px; font-weight: 600; }}
+ QLabel#tagline {{ color: {B.INK_SOFT}; font-size: 12px; }}
+ QLabel#status {{ color: {B.INK_SOFT}; font-size: 12px; }}
+ QLabel#footer {{ color: {B.MUTED}; font-size: 11px; }}
+-
++QLabel#modeLabel {{ color: {B.INK_SOFT}; font-size: 12px; }}
++QCheckBox {{ color: {B.INK}; font-size: 12px; spacing: 6px; }}
++QComboBox {{
++    background: {B.SURFACE}; color: {B.INK};
++    border: 1px solid {B.LINE}; border-radius: 9px;
++    padding: 7px 12px; font-size: 12px; min-width: 195px;
++}}
++QComboBox:hover {{ border-color: {B.MINT}; }}
++QComboBox::drop-down {{ border: none; width: 22px; }}
++QComboBox QAbstractItemView {{
++    background: {B.SURFACE}; color: {B.INK};
++    border: 1px solid {B.LINE}; selection-background-color: {B.ACCENT_BG};
++    selection-color: {B.INK};
++}}
+ QPushButton {{
+     background: {B.SURFACE}; color: {B.INK};
+     border: 1px solid {B.LINE}; border-radius: 9px;
+@@ -79,13 +106,11 @@ QPushButton#primary {{
+     font-weight: 600;
+ }}
+ QPushButton#primary:hover {{ background: {B.MINT_LIGHT}; }}
+-
+ QProgressBar {{
+     background: {B.LINE}; border: none; border-radius: 5px;
+     height: 8px; text-align: center; color: transparent;
+ }}
+ QProgressBar::chunk {{ background: {B.MINT}; border-radius: 5px; }}
+-
+ QTextEdit {{
+     background: {B.SURFACE}; border: 1px solid {B.LINE};
+     border-radius: 12px; padding: 10px; color: {B.INK};
+@@ -95,16 +120,24 @@ QTextEdit {{
+ 
+ 
+ class Worker(QObject):
+-    """Exécute les conversions hors du thread graphique."""
++    """Выполняет конвертацию в отдельном потоке, не блокируя интерфейс."""
+ 
+     progress = Signal(int, int, str)
+     file_done = Signal(str)
+     file_failed = Signal(str)
+     finished = Signal(int, int)
+ 
+-    def __init__(self, files: list[Path]) -> None:
++    def __init__(
++        self,
++        files: list[Path],
++        *,
++        output_format: str = "auto",
++        sheet_per_table: bool = False,
++    ) -> None:
+         super().__init__()
+         self._files = files
++        self._output_format = output_format
++        self._sheet_per_table = sheet_per_table
+         self._cancelled = False
+ 
+     def cancel(self) -> None:
+@@ -119,38 +152,41 @@ class Worker(QObject):
+                     break
+                 self.progress.emit(index, total, src.name)
+                 try:
+-                    result = convert(src)
+-                    # Tout ce qui vient du système de fichiers ou du document
+-                    # est échappé : QTextEdit interprète le HTML, et les
+-                    # avertissements contiennent des URL issues du document.
++                    kwargs: dict = {}
++                    if self._output_format == "xlsx":
++                        kwargs["output_format"] = "xlsx"
++                        kwargs["sheet_per_table"] = self._sheet_per_table
++                    result = convert(src, **kwargs)
+                     body = (
+                         f'<div style="margin-bottom:6px">'
+                         f'<span style="color:{B.OK_INK}">&#10003;</span> '
+-                        f'<b>{html.escape(src.name)}</b> &rarr; '
+-                        f'{html.escape(result.output.name)} '
++                        f"<b>{html.escape(src.name)}</b> &rarr; "
++                        f"{html.escape(result.output.name)} "
+                         f'<span style="color:{B.MUTED}">'
+-                        f'({result.duration_s:.1f}&nbsp;s)</span>'
++                        f"({result.duration_s:.1f}&nbsp;с)</span>"
+                     )
+                     for warning in result.warnings:
+-                        body += (f'<br><span style="color:{B.WARN_INK}">'
+-                                 f'&#9888; {html.escape(warning)}</span>')
++                        body += (
++                            f'<br><span style="color:{B.WARN_INK}">'
++                            f"&#9888; {html.escape(warning)}</span>"
++                        )
+                     self.file_done.emit(body + "</div>")
+                     ok += 1
+                 except ConversionError as exc:
+                     self.file_failed.emit(
+                         f'<div style="margin-bottom:6px">'
+                         f'<span style="color:{B.ERR_INK}">&#10007;</span> '
+-                        f'<b>{html.escape(src.name)}</b><br>'
++                        f"<b>{html.escape(src.name)}</b><br>"
+                         f'<span style="color:{B.MUTED}">'
+-                        f'{html.escape(str(exc))}</span></div>'
++                        f"{html.escape(str(exc))}</span></div>"
+                     )
+                     failed += 1
+                 except Exception as exc:
+-                    log.exception("Erreur inattendue sur %s", src)
++                    log.exception("Неожиданная ошибка при обработке %s", src)
+                     self.file_failed.emit(
+                         f'<div><span style="color:{B.ERR_INK}">&#10007;</span> '
+-                        f'<b>{html.escape(src.name)}</b> — '
+-                        f'erreur interne : {html.escape(str(exc))}</div>'
++                        f"<b>{html.escape(src.name)}</b> — "
++                        f"внутренняя ошибка: {html.escape(str(exc))}</div>"
+                     )
+                     failed += 1
+         finally:
+@@ -158,14 +194,14 @@ class Worker(QObject):
+ 
+ 
+ class DropZone(QFrame):
+-    """Zone de dépôt, avec le colibri en filigrane."""
++    """Зона перетаскивания файлов с водяным знаком колибри."""
+ 
+     dropped = Signal(list)
+ 
+     def __init__(self, ratio: float) -> None:
+         super().__init__()
+         self.setAcceptDrops(True)
+-        self.setMinimumHeight(190)
++        self.setMinimumHeight(185)
+         self.setObjectName("dropzone")
+ 
+         layout = QVBoxLayout(self)
+@@ -176,13 +212,13 @@ class DropZone(QFrame):
+         self.mark.setPixmap(svg_pixmap(B.COLIBRI_WATERMARK, 88, ratio))
+         self.mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+ 
+-        self.title = QLabel("Déposez vos fichiers ici")
++        self.title = QLabel("Перетащите файлы сюда")
+         self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+         self.title.setStyleSheet(
+             f"color:{B.INK}; font-size:15px; font-weight:600; background:transparent;"
+         )
+ 
+-        subtitle = QLabel("Word → PDF   ·   PDF → Word")
++        subtitle = QLabel("Word → PDF   ·   PDF → Word   ·   Word / PDF → Excel (.xlsx)")
+         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+         subtitle.setStyleSheet(
+             f"color:{B.INK_SOFT}; font-size:12px; background:transparent;"
+@@ -201,7 +237,7 @@ class DropZone(QFrame):
+             f"background: {fill}; }}"
+         )
+         self.title.setText(
+-            "Relâchez pour convertir" if active else "Déposez vos fichiers ici"
++            "Отпустите для конвертации" if active else "Перетащите файлы сюда"
+         )
+ 
+     @staticmethod
+@@ -209,7 +245,7 @@ class DropZone(QFrame):
+         files = []
+         for url in event.mimeData().urls():
+             if not url.isLocalFile():
+-                continue  # application hors-ligne : on ignore les URL distantes
++                continue
+             path = Path(url.toLocalFile())
+             if path.is_file() and path.suffix.lower() in SUPPORTED_INPUT:
+                 files.append(path)
+@@ -225,7 +261,7 @@ class DropZone(QFrame):
+ 
+     def dropEvent(self, event) -> None:
+         self._set_active(False)
+-        files = list(dict.fromkeys(self._extract(event)))  # dédoublonne
++        files = list(dict.fromkeys(self._extract(event)))
+         if files:
+             event.acceptProposedAction()
+             self.dropped.emit(files)
+@@ -237,7 +273,7 @@ class MainWindow(QWidget):
+         self.setObjectName("root")
+         self.setWindowTitle(B.APP_NAME)
+         self.setWindowIcon(app_icon())
+-        self.setMinimumSize(660, 620)
++        self.setMinimumSize(680, 640)
+         self.setStyleSheet(STYLESHEET)
+ 
+         ratio = self.devicePixelRatioF() or 1.0
+@@ -256,29 +292,48 @@ class MainWindow(QWidget):
+         root.addWidget(self.dropzone)
+ 
+         actions = QHBoxLayout()
+-        browse = QPushButton("Choisir des fichiers…")
++        actions.setSpacing(12)
++
++        browse = QPushButton("Выбрать файлы…")
+         browse.setObjectName("primary")
+         browse.clicked.connect(self.browse)
+         actions.addWidget(browse)
++
++        mode_label = QLabel("Режим:")
++        mode_label.setObjectName("modeLabel")
++        actions.addWidget(mode_label)
++
++        self.mode_combo = QComboBox()
++        self.mode_combo.addItem("Авто (Word ↔ PDF)", "auto")
++        self.mode_combo.addItem("В Excel (.xlsx)", "xlsx")
++        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
++        actions.addWidget(self.mode_combo)
++
+         actions.addStretch()
+         root.addLayout(actions)
+ 
++        self.sheet_per_table_cb = QCheckBox(
++            "Разделять таблицы по отдельным листам Excel"
++        )
++        self.sheet_per_table_cb.setVisible(False)
++        root.addWidget(self.sheet_per_table_cb)
++
+         self.progress = QProgressBar()
+         self.progress.setVisible(False)
+         root.addWidget(self.progress)
+ 
+-        self.status = QLabel("Prêt.")
++        self.status = QLabel("Готово.")
+         self.status.setObjectName("status")
+         root.addWidget(self.status)
+ 
+         self.output = QTextEdit()
+         self.output.setReadOnly(True)
+-        self.output.document().setMaximumBlockCount(5000)  # borne la mémoire
++        self.output.document().setMaximumBlockCount(5000)
+         root.addWidget(self.output, stretch=1)
+ 
+         footer = QLabel(
+-            "Le fichier converti est enregistré à côté de l'original. "
+-            "Aucune donnée ne quitte votre ordinateur."
++            "Готовый файл сохраняется рядом с исходным. "
++            "Все операции выполняются локально — данные не покидают ваш компьютер."
+         )
+         footer.setObjectName("footer")
+         footer.setWordWrap(True)
+@@ -287,7 +342,7 @@ class MainWindow(QWidget):
+         if initial:
+             self.start(initial)
+ 
+-    # -- Construction --------------------------------------------------------
++    # -- Построение интерфейса -----------------------------------------------
+ 
+     def _build_header(self, ratio: float) -> QHBoxLayout:
+         header = QHBoxLayout()
+@@ -307,19 +362,23 @@ class MainWindow(QWidget):
+         text.addWidget(title)
+         text.addWidget(tagline)
+         header.addLayout(text)
+-        header.addStretch()
+ 
++        header.addStretch()
+         version = QLabel(f"v{__version__}")
+         version.setObjectName("footer")
+         header.addWidget(version, alignment=Qt.AlignmentFlag.AlignBottom)
+         return header
+ 
+-    # -- Conversion ----------------------------------------------------------
++    def _on_mode_changed(self) -> None:
++        is_xlsx = self.mode_combo.currentData() == "xlsx"
++        self.sheet_per_table_cb.setVisible(is_xlsx)
++
++    # -- Конвертация ---------------------------------------------------------
+ 
+     def browse(self) -> None:
+         patterns = " ".join(f"*{e}" for e in sorted(SUPPORTED_INPUT))
+         paths, _ = QFileDialog.getOpenFileNames(
+-            self, "Fichiers à convertir", "", f"Documents ({patterns})"
++            self, "Выберите файлы для конвертации", "", f"Документы ({patterns})"
+         )
+         if paths:
+             self.start([Path(p) for p in paths])
+@@ -329,23 +388,28 @@ class MainWindow(QWidget):
+             return
+         if self._thread is not None:
+             QMessageBox.information(
+-                self, "Conversion en cours",
+-                "Attendez la fin de la conversion en cours."
++                self,
++                "Идёт конвертация",
++                "Дождитесь завершения текущей конвертации.",
+             )
+             return
+ 
++        output_format = self.mode_combo.currentData() or "auto"
++        sheet_per_table = self.sheet_per_table_cb.isChecked()
++
+         self.output.clear()
+         self.progress.setVisible(True)
+         self.progress.setRange(0, len(files))
+         self.progress.setValue(0)
+ 
+         self._thread = QThread(self)
+-        self._worker = Worker(files)
++        self._worker = Worker(
++            files,
++            output_format=output_format,
++            sheet_per_table=sheet_per_table,
++        )
+         self._worker.moveToThread(self._thread)
+-
+         self._thread.started.connect(self._worker.run)
+-        # Destruction pilotée par la fin du THREAD : un deleteLater mis en file
+-        # dans une boucle qu'on va fermer ne serait jamais traité.
+         self._thread.finished.connect(self._worker.deleteLater)
+         self._worker.progress.connect(self._on_progress)
+         self._worker.file_done.connect(self.output.append)
+@@ -355,13 +419,12 @@ class MainWindow(QWidget):
+ 
+     def _on_progress(self, index: int, total: int, name: str) -> None:
+         self.progress.setValue(index - 1)
+-        self.status.setText(f"Conversion {index}/{total} — {name}")
++        self.status.setText(f"Конвертация {index}/{total} — {name}")
+ 
+     def _on_finished(self, ok: int, failed: int) -> None:
+         self.progress.setValue(self.progress.maximum())
+-        self.status.setText(
+-            f"Terminé — {ok} réussie(s)" + (f", {failed} en échec" if failed else "")
+-        )
++        err_part = f", ошибок: {failed}" if failed else ""
++        self.status.setText(f"Готово — успешно: {ok}{err_part}")
+         self._teardown()
+         if self._closing:
+             self.close()
+@@ -370,7 +433,7 @@ class MainWindow(QWidget):
+         if self._thread is not None:
+             self._thread.quit()
+             if not self._thread.wait(10_000):
+-                log.error("Thread de conversion non terminé dans les délais.")
++                log.error("Поток конвертации не завершился в срок.")
+             self._thread.deleteLater()
+         self._thread = None
+         self._worker = None
+@@ -379,19 +442,19 @@ class MainWindow(QWidget):
+         if self._worker is None:
+             event.accept()
+             return
+-        # Un backend natif ne s'interrompt pas. Détruire le QThread ici
+-        # provoquerait un abandon du processus : on diffère la fermeture.
+         self._closing = True
+         self._worker.cancel()
+-        self.status.setText("Fermeture après le fichier en cours…")
++        self.status.setText("Закрытие после завершения текущего файла…")
+         event.ignore()
+ 
+ 
+ def run(argv: list[str] | None = None) -> int:
+     argv = list(sys.argv if argv is None else argv)
+     initial = [
+-        Path(a) for a in argv[1:]
+-        if not a.startswith("-") and Path(a).is_file()
++        Path(a)
++        for a in argv[1:]
++        if not a.startswith("-")
++        and Path(a).is_file()
+         and Path(a).suffix.lower() in SUPPORTED_INPUT
+     ]
+     app = QApplication.instance() or QApplication(argv)
+@@ -400,7 +463,6 @@ def run(argv: list[str] | None = None) -> int:
+     font = QFont()
+     font.setPointSize(10)
+     app.setFont(font)
+-
+     window = MainWindow(initial)
+     window.show()
+     _install_sigint(app, window)
+@@ -408,31 +470,18 @@ def run(argv: list[str] | None = None) -> int:
+ 
+ 
+ def _install_sigint(app: QApplication, window: MainWindow) -> None:
+-    """
+-    Rend Ctrl+C utilisable depuis un terminal.
+-
+-    Sans ceci, `app.exec()` reste dans la boucle C++ de Qt : l'interpréteur
+-    Python ne reprend jamais la main, le gestionnaire de signal n'est donc
+-    jamais exécuté, et le processus est abattu au milieu de la destruction
+-    des objets Qt — d'où le « segmentation fault ».
+-
+-    Deux pièces sont nécessaires :
+-      - un QTimer inactif qui rend périodiquement la main à l'interpréteur,
+-        seul moyen pour Python de traiter le signal reçu ;
+-      - un gestionnaire qui demande une fermeture propre, puis force la
+-        sortie si un second Ctrl+C arrive.
+-    """
++    """Корректная обработка Ctrl+C из терминала."""
+     state = {"asked": False}
+ 
+     def handler(signum, frame):
+         if state["asked"]:
+-            # Deuxième Ctrl+C : l'utilisateur insiste, on sort sans passer
+-            # par la destruction Qt (c'est elle qui plantait).
+-            log.warning("Interruption forcée.")
++            log.warning("Принудительное завершение.")
+             os._exit(130)
+         state["asked"] = True
+-        print("\nFermeture en cours… (Ctrl+C à nouveau pour forcer)",
+-              file=sys.stderr)
++        print(
++            "\nЗавершение работы… (нажмите Ctrl+C ещё раз для принудительного выхода)",
++            file=sys.stderr,
++        )
+         window.close()
+         if window.isHidden() or not window.isVisible():
+             app.quit()
+@@ -441,13 +490,9 @@ def _install_sigint(app: QApplication, window: MainWindow) -> None:
+         try:
+             signal.signal(sig, handler)
+         except (ValueError, OSError, AttributeError) as exc:
+-            # Pas de gestionnaire possible hors du thread principal (ValueError)
+-            # ou sur certaines plateformes : Ctrl+C restera alors moins
+-            # gracieux, mais l'application continue de fonctionner.
+-            log.debug("Gestionnaire pour %s non installé : %s", sig, exc)
++            log.debug("Обработчик для %s не установлен: %s", sig, exc)
+ 
+-    # 200 ms : imperceptible en charge CPU, largement assez réactif.
+     heartbeat = QTimer(app)
+     heartbeat.start(200)
+     heartbeat.timeout.connect(lambda: None)
+-    app._sigint_timer = heartbeat  # empêche la collecte du timer
++    app._sigint_timer = heartbeat  # сохраняем ссылку от сборки мусора
+diff --git a/colibri_converter/render/model.py b/colibri_converter/render/model.py
+index e45b1c1..d85cd7d 100644
+--- a/colibri_converter/render/model.py
++++ b/colibri_converter/render/model.py
+@@ -35,6 +35,7 @@ class Run:
+     font_name: str = "Liberation Sans"
+     font_size_pt: float = 11.0
+     color_hex: str | None = None  # "RRGGBB" ; None = couleur par défaut (encre du thème)
++    highlight_hex: str | None = None  # surlignage w:highlight / fond de run ("RRGGBB")
+     hyperlink_url: str | None = None
+ 
+ 
+@@ -81,23 +82,51 @@ class Paragraph:
+     keep_with_next: bool = False
+ 
+ 
++@dataclass
++class BorderSide:
++    style: str = "single"  # OOXML: single, double, dashed, dotted, thick, none, nil...
++    color_hex: str | None = None  # "RRGGBB" ; None = noir par défaut
++    size_pt: float = 0.5  # épaisseur en points (OOXML w:sz / 8)
++
++
++@dataclass
++class CellBorders:
++    top: BorderSide | None = None
++    bottom: BorderSide | None = None
++    left: BorderSide | None = None
++    right: BorderSide | None = None
++
++
+ @dataclass
+ class TableCell:
+     blocks: list[Block] = field(default_factory=list)
+     col_span: int = 1
+     is_merge_continuation: bool = False  # vMerge="continue" : fusionnée avec la cellule au-dessus
+     shading_hex: str | None = None
++    v_align: str | None = None  # "top" | "center" | "bottom"
++    borders: CellBorders | None = None
++    width_pt: float | None = None
++    padding_top_pt: float | None = None
++    padding_bottom_pt: float | None = None
++    padding_left_pt: float | None = None
++    padding_right_pt: float | None = None
+ 
+ 
+ @dataclass
+ class TableRow:
+     cells: list[TableCell] = field(default_factory=list)
++    height_pt: float | None = None
++    is_header: bool = False
+ 
+ 
+ @dataclass
+ class Table:
+     rows: list[TableRow] = field(default_factory=list)
+     col_widths_pt: list[float] = field(default_factory=list)
++    borders: CellBorders | None = None
++    inside_h: BorderSide | None = None
++    inside_v: BorderSide | None = None
++    default_shading_hex: str | None = None
+ 
+ 
+ Block = Paragraph | Table
+diff --git a/colibri_converter/render/ooxml_parser.py b/colibri_converter/render/ooxml_parser.py
+index 5bb83b1..ef70f82 100644
+--- a/colibri_converter/render/ooxml_parser.py
++++ b/colibri_converter/render/ooxml_parser.py
+@@ -41,6 +41,8 @@ from .model import (
+     Run,
+     Section,
+     Table,
++    BorderSide,
++    CellBorders,
+     TableCell,
+     TableRow,
+ )
+@@ -394,6 +396,7 @@ def _run_template(run: DocxRun, para_style, ctx: _Ctx) -> Run:
+         font_name=resolved_family,
+         font_size_pt=_font_size_pt(run, para_style, ctx.doc_default_size),
+         color_hex=_font_color(run, para_style),
++        highlight_hex=_run_highlight(run),
+     )
+ 
+ 
+@@ -470,9 +473,187 @@ def _parse_inline(para: DocxParagraph, ctx: _Ctx) -> list:
+ 
+ 
+ # --------------------------------------------------------------------------
+-# Tableaux
++# Tableaux & surlignage
+ # --------------------------------------------------------------------------
+ 
++_HIGHLIGHT_MAP = {
++    "yellow": "FFFF00",
++    "green": "00FF00",
++    "cyan": "00FFFF",
++    "magenta": "FF00FF",
++    "blue": "0000FF",
++    "red": "FF0000",
++    "darkblue": "000080",
++    "darkcyan": "008080",
++    "darkgreen": "008000",
++    "darkmagenta": "800080",
++    "darkred": "800000",
++    "darkyellow": "808000",
++    "darkgray": "A9A9A9",
++    "lightgray": "D3D3D3",
++    "black": "000000",
++    "white": "FFFFFF",
++}
++
++_HEX6_RE_CHARS = frozenset("0123456789abcdefABCDEF")
++
++
++def _clean_hex_color(raw: str | None) -> str | None:
++    if not raw:
++        return None
++    val = raw.strip().lstrip("#")
++    if len(val) == 6 and all(ch in _HEX6_RE_CHARS for ch in val):
++        return val.upper()
++    return None
++
++
++def _run_highlight(run: DocxRun) -> str | None:
++    rpr = run._r.find(qn("w:rPr"))
++    if rpr is None:
++        return None
++    hl = rpr.find(qn("w:highlight"))
++    if hl is not None:
++        name = (hl.get(qn("w:val")) or "").lower()
++        if name in _HIGHLIGHT_MAP:
++            return _HIGHLIGHT_MAP[name]
++    shd = rpr.find(qn("w:shd"))
++    if shd is not None:
++        fill = shd.get(qn("w:fill"))
++        if fill and fill.lower() not in ("auto", ""):
++            return _clean_hex_color(fill)
++    return None
++
++
++def _parse_border_side(el) -> BorderSide | None:
++    if el is None:
++        return None
++    style = (el.get(qn("w:val")) or "").strip()
++    if not style:
++        return None
++    color = _clean_hex_color(el.get(qn("w:color")))
++    sz_raw = el.get(qn("w:sz"))
++    size_pt = 0.5
++    if sz_raw:
++        try:
++            # OOXML : 1/8 de point
++            size_pt = max(0.0, int(sz_raw) / 8.0)
++        except ValueError:
++            size_pt = 0.5
++    return BorderSide(style=style, color_hex=color, size_pt=size_pt)
++
++
++def _parse_borders_el(
++    borders_el,
++) -> tuple[CellBorders | None, BorderSide | None, BorderSide | None]:
++    if borders_el is None:
++        return None, None, None
++    top = _parse_border_side(borders_el.find(qn("w:top")))
++    bottom = _parse_border_side(borders_el.find(qn("w:bottom")))
++    left = _parse_border_side(borders_el.find(qn("w:left")))
++    if left is None:
++        left = _parse_border_side(borders_el.find(qn("w:start")))
++    right = _parse_border_side(borders_el.find(qn("w:right")))
++    if right is None:
++        right = _parse_border_side(borders_el.find(qn("w:end")))
++    inside_h = _parse_border_side(borders_el.find(qn("w:insideH")))
++    inside_v = _parse_border_side(borders_el.find(qn("w:insideV")))
++    outer = CellBorders(top=top, bottom=bottom, left=left, right=right)
++    if all(side is None for side in (top, bottom, left, right)):
++        outer = None
++    return outer, inside_h, inside_v
++
++
++def _merge_borders(base: CellBorders | None, override: CellBorders | None) -> CellBorders | None:
++    if base is None:
++        return override
++    if override is None:
++        return base
++    return CellBorders(
++        top=override.top if override.top is not None else base.top,
++        bottom=override.bottom if override.bottom is not None else base.bottom,
++        left=override.left if override.left is not None else base.left,
++        right=override.right if override.right is not None else base.right,
++    )
++
++
++def _twips_to_pt(raw: str | None) -> float | None:
++    if not raw:
++        return None
++    try:
++        return int(raw) / 20.0
++    except ValueError:
++        return None
++
++
++def _parse_tc_width_pt(tcpr) -> float | None:
++    if tcpr is None:
++        return None
++    tcw = tcpr.find(qn("w:tcW"))
++    if tcw is None:
++        return None
++    wtype = (tcw.get(qn("w:type")) or "dxa").lower()
++    if wtype == "dxa":
++        return _twips_to_pt(tcw.get(qn("w:w")))
++    return None
++
++
++def _parse_margins(mar_el) -> tuple[float | None, float | None, float | None, float | None]:
++    if mar_el is None:
++        return None, None, None, None
++
++    def _side(tag: str, alt: str | None = None) -> float | None:
++        el = mar_el.find(qn(tag))
++        if el is None and alt is not None:
++            el = mar_el.find(qn(alt))
++        if el is None:
++            return None
++        return _twips_to_pt(el.get(qn("w:w")))
++
++    return (
++        _side("w:top"),
++        _side("w:bottom"),
++        _side("w:left", "w:start"),
++        _side("w:right", "w:end"),
++    )
++
++
++def _style_table_defaults(
++    table: DocxTable,
++) -> tuple[CellBorders | None, BorderSide | None, BorderSide | None, str | None]:
++    borders = None
++    inside_h = None
++    inside_v = None
++    shading = None
++    style = getattr(table, "style", None)
++    for s in _walk_style_chain(style):
++        el = getattr(s, "element", None)
++        if el is None:
++            continue
++        tblpr = el.find(qn("w:tblPr"))
++        if tblpr is not None:
++            b_el = tblpr.find(qn("w:tblBorders"))
++            if b_el is not None:
++                sb, sih, siv = _parse_borders_el(b_el)
++                borders = _merge_borders(sb, borders)
++                if inside_h is None:
++                    inside_h = sih
++                if inside_v is None:
++                    inside_v = siv
++            if shading is None:
++                shd_el = tblpr.find(qn("w:shd"))
++                if shd_el is not None:
++                    fill = shd_el.get(qn("w:fill"))
++                    if fill and fill.lower() not in ("auto", ""):
++                        shading = _clean_hex_color(fill)
++        tcpr = el.find(qn("w:tcPr"))
++        if tcpr is not None and shading is None:
++            shd_el = tcpr.find(qn("w:shd"))
++            if shd_el is not None:
++                fill = shd_el.get(qn("w:fill"))
++                if fill and fill.lower() not in ("auto", ""):
++                    shading = _clean_hex_color(fill)
++    return borders, inside_h, inside_v, shading
++
+ 
+ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
+     tbl = table._tbl
+@@ -480,17 +661,67 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
+     col_widths_pt: list[float] = []
+     if grid is not None:
+         for gridcol in grid.findall(qn("w:gridCol")):
+-            w = gridcol.get(qn("w:w"))
+-            col_widths_pt.append((int(w) / 20.0) if w else 72.0)  # twips -> pt
++            w = _twips_to_pt(gridcol.get(qn("w:w")))
++            col_widths_pt.append(w if w and w > 0 else 72.0)
++
++    style_borders, style_ih, style_iv, style_shd = _style_table_defaults(table)
++    tbl_borders = style_borders
++    tbl_ih = style_ih
++    tbl_iv = style_iv
++    default_mar: tuple[float | None, float | None, float | None, float | None] = (
++        None,
++        None,
++        None,
++        None,
++    )
++    tbl_shd = style_shd
++
++    tblpr = tbl.find(qn("w:tblPr"))
++    if tblpr is not None:
++        b_el = tblpr.find(qn("w:tblBorders"))
++        if b_el is not None:
++            db, dih, div = _parse_borders_el(b_el)
++            tbl_borders = _merge_borders(tbl_borders, db)
++            if dih is not None:
++                tbl_ih = dih
++            if div is not None:
++                tbl_iv = div
++        mar_el = tblpr.find(qn("w:tblCellMar"))
++        if mar_el is not None:
++            default_mar = _parse_margins(mar_el)
++        shd_el = tblpr.find(qn("w:shd"))
++        if shd_el is not None:
++            fill = shd_el.get(qn("w:fill"))
++            if fill and fill.lower() not in ("auto", ""):
++                cleaned = _clean_hex_color(fill)
++                if cleaned:
++                    tbl_shd = cleaned
+ 
+     rows_out: list[TableRow] = []
+     for tr in tbl.findall(qn("w:tr")):
++        row_height_pt: float | None = None
++        is_header = False
++        trpr = tr.find(qn("w:trPr"))
++        if trpr is not None:
++            th_el = trpr.find(qn("w:trHeight"))
++            if th_el is not None:
++                row_height_pt = _twips_to_pt(th_el.get(qn("w:val")))
++            hdr_el = trpr.find(qn("w:tblHeader"))
++            if hdr_el is not None:
++                val = (hdr_el.get(qn("w:val")) or "true").lower()
++                is_header = val not in ("0", "false", "off")
++
+         cells_out: list[TableCell] = []
+         for tc in tr.findall(qn("w:tc")):
+             tcpr = tc.find(qn("w:tcPr"))
+             gridspan = 1
+             is_continuation = False
+-            shading_hex = None
++            shading_hex: str | None = None
++            v_align: str | None = None
++            cell_borders: CellBorders | None = None
++            cell_width_pt: float | None = None
++            pad_top, pad_bottom, pad_left, pad_right = default_mar
++
+             if tcpr is not None:
+                 gs_el = tcpr.find(qn("w:gridSpan"))
+                 if gs_el is not None:
+@@ -506,7 +737,23 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
+                 if shd_el is not None:
+                     fill = shd_el.get(qn("w:fill"))
+                     if fill and fill.lower() not in ("auto", ""):
+-                        shading_hex = fill
++                        shading_hex = _clean_hex_color(fill)
++                va_el = tcpr.find(qn("w:vAlign"))
++                if va_el is not None:
++                    va_val = (va_el.get(qn("w:val")) or "").lower()
++                    if va_val in ("top", "center", "bottom"):
++                        v_align = va_val
++                cb_el = tcpr.find(qn("w:tcBorders"))
++                if cb_el is not None:
++                    cell_borders, _, _ = _parse_borders_el(cb_el)
++                cell_width_pt = _parse_tc_width_pt(tcpr)
++                cmar_el = tcpr.find(qn("w:tcMar"))
++                if cmar_el is not None:
++                    ct, cb, cl, cr = _parse_margins(cmar_el)
++                    pad_top = ct if ct is not None else pad_top
++                    pad_bottom = cb if cb is not None else pad_bottom
++                    pad_left = cl if cl is not None else pad_left
++                    pad_right = cr if cr is not None else pad_right
+ 
+             blocks: list[Block] = []
+             if not is_continuation:
+@@ -517,12 +764,38 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
+                     ctx.warnings.append(f"Cellule de tableau illisible ignorée : {exc}")
+ 
+             cells_out.append(TableCell(
+-                blocks=blocks, col_span=gridspan,
+-                is_merge_continuation=is_continuation, shading_hex=shading_hex,
++                blocks=blocks,
++                col_span=gridspan,
++                is_merge_continuation=is_continuation,
++                shading_hex=shading_hex,
++                v_align=v_align,
++                borders=cell_borders,
++                width_pt=cell_width_pt,
++                padding_top_pt=pad_top,
++                padding_bottom_pt=pad_bottom,
++                padding_left_pt=pad_left,
++                padding_right_pt=pad_right,
+             ))
+-        rows_out.append(TableRow(cells=cells_out))
+-
+-    return Table(rows=rows_out, col_widths_pt=col_widths_pt)
++        rows_out.append(TableRow(cells=cells_out, height_pt=row_height_pt, is_header=is_header))
++
++    if not col_widths_pt and rows_out:
++        first_row = rows_out[0]
++        for cell in first_row.cells:
++            w_each = (
++                (cell.width_pt / cell.col_span)
++                if (cell.width_pt and cell.width_pt > 0)
++                else 72.0
++            )
++            col_widths_pt.extend([w_each] * cell.col_span)
++
++    return Table(
++        rows=rows_out,
++        col_widths_pt=col_widths_pt,
++        borders=tbl_borders,
++        inside_h=tbl_ih,
++        inside_v=tbl_iv,
++        default_shading_hex=tbl_shd,
++    )
+ 
+ 
+ # --------------------------------------------------------------------------
+diff --git a/colibri_converter/render/worker.py b/colibri_converter/render/worker.py
+index 10163bd..d593615 100644
+--- a/colibri_converter/render/worker.py
++++ b/colibri_converter/render/worker.py
+@@ -1,11 +1,8 @@
+-"""
+-Point d'entrée du worker isolé : parse le .docx puis rend le PDF, dans un
+-processus séparé (voir isolation.py). Le parsing OOXML est désormais fait en
++"""Point d'entrée du worker isolé : parse le .docx puis rend le PDF ou le XLSX,
++dans un processus séparé (voir isolation.py). Le parsing OOXML est fait en
+ Python dans le processus de rendu (python-docx/lxml) : c'est une surface
+-d'attaque sur fichier hostile qui a besoin de la même isolation mémoire/
+-timeout que le worker pdf2docx existant, plutôt que de bénéficier
+-"gratuitement" de la frontière de processus qu'offrait `soffice` avant.
+-"""
++d'attaque sur fichier hostile qui a besoin de la même isolation mémoire/timeout
++que le worker pdf2docx existant."""
+ 
+ from __future__ import annotations
+ 
+@@ -27,10 +24,30 @@ def _worker(src: str, dst: str, warnings_path: str, pdfa: bool) -> None:
+     Path(warnings_path).write_text(json.dumps(model.warnings), encoding="utf-8")
+ 
+ 
++def _worker_xlsx(src: str, dst: str, warnings_path: str, sheet_per_table: bool) -> None:
++    apply_worker_limits()
++    from . import xlsx_writer
++
++    model = ooxml_parser.parse(Path(src))
++    xlsx_writer.render(model, Path(dst), sheet_per_table=sheet_per_table)
++    Path(warnings_path).write_text(json.dumps(model.warnings), encoding="utf-8")
++
++
++def _read_warnings(warnings_path: Path) -> list[str]:
++    warnings: list[str] = []
++    if warnings_path.is_file():
++        try:
++            warnings = json.loads(warnings_path.read_text(encoding="utf-8"))
++        except (OSError, ValueError) as exc:
++            log.debug("Avertissements du worker illisibles : %s", exc)
++        finally:
++            warnings_path.unlink(missing_ok=True)
++    return warnings
++
++
+ def render_docx_isolated(src: Path, dst: Path, *, pdfa: bool, timeout: int) -> list[str]:
+     """
+     Rend `src` (.docx) en PDF vers `dst`, dans un processus isolé.
+-
+     Retourne les avertissements accumulés pendant le parsing/rendu (formats
+     non pris en charge, listes non résolues, images manquantes...). Lève
+     TimeoutError ou RuntimeError en cas d'échec — à l'appelant (engine.py)
+@@ -39,8 +56,10 @@ def render_docx_isolated(src: Path, dst: Path, *, pdfa: bool, timeout: int) -> l
+     warnings_path = dst.with_suffix(dst.suffix + ".warnings.json")
+     try:
+         run_isolated(
+-            _worker, (str(src), str(dst), str(warnings_path), pdfa),
+-            timeout=timeout, output_path=dst,
++            _worker,
++            (str(src), str(dst), str(warnings_path), pdfa),
++            timeout=timeout,
++            output_path=dst,
+         )
+     except WorkerFailed as exc:
+         if exc.kind == "timeout":
+@@ -48,13 +67,31 @@ def render_docx_isolated(src: Path, dst: Path, *, pdfa: bool, timeout: int) -> l
+         if exc.kind == "crash":
+             raise RuntimeError(f"Échec du rendu (code {exc.detail}).") from None
+         raise RuntimeError("Le rendu n'a produit aucun contenu exploitable.") from None
++    return _read_warnings(warnings_path)
+ 
+-    warnings: list[str] = []
+-    if warnings_path.is_file():
+-        try:
+-            warnings = json.loads(warnings_path.read_text(encoding="utf-8"))
+-        except (OSError, ValueError) as exc:
+-            log.debug("Avertissements du worker illisibles : %s", exc)
+-        finally:
+-            warnings_path.unlink(missing_ok=True)
+-    return warnings
++
++def render_docx_to_xlsx_isolated(
++    src: Path,
++    dst: Path,
++    *,
++    sheet_per_table: bool = False,
++    timeout: int = 120,
++) -> list[str]:
++    """
++    Rend `src` (.docx) en Excel (.xlsx) vers `dst`, dans un processus isolé.
++    """
++    warnings_path = dst.with_suffix(dst.suffix + ".warnings.json")
++    try:
++        run_isolated(
++            _worker_xlsx,
++            (str(src), str(dst), str(warnings_path), sheet_per_table),
++            timeout=timeout,
++            output_path=dst,
++        )
++    except WorkerFailed as exc:
++        if exc.kind == "timeout":
++            raise TimeoutError(f"Экспорт в Excel прерван после {timeout} с.") from None
++        if exc.kind == "crash":
++            raise RuntimeError(f"Сбой экспорта в Excel (код {exc.detail}).") from None
++        raise RuntimeError("Экспорт в Excel не создал корректный файл.") from None
++    return _read_warnings(warnings_path)
+diff --git a/colibri_converter/render/xlsx_writer.py b/colibri_converter/render/xlsx_writer.py
+new file mode 100644
+index 0000000..894fae9
+--- /dev/null
++++ b/colibri_converter/render/xlsx_writer.py
+@@ -0,0 +1,693 @@
++"""Рендерер внутреннего DocModel в настоящий файл Excel (.xlsx) на openpyxl.
++
++Потребляет ту же модель (model.py), что и pdf_writer.py — поэтому не требует
++ни промежуточного HTML, ни Microsoft Office, ни LibreOffice. Поддерживает:
++  - ширину столбцов (w:tblGrid / w:tcW) и высоту строк (w:trHeight + авторасчёт);
++  - горизонтальные (gridSpan) и вертикальные (vMerge) объединения ячеек;
++  - границы ячеек и таблиц (tcBorders / tblBorders / insideH / insideV);
++  - цвет заливки ячеек, шрифты, цвета текста, выделение, гиперссылки;
++  - выравнивание по горизонтали и вертикали, перенос строк;
++  - безопасную обработку формулоподобных строк (защита от CSV/Excel-инъекций);
++  - распознавание чисел и процентов (без порчи ведущих нулей и длинных кодов).
++"""
++
++from __future__ import annotations
++
++import math
++import re
++from pathlib import Path
++
++from openpyxl import Workbook
++from openpyxl.cell.rich_text import CellRichText, TextBlock
++from openpyxl.cell.text import InlineFont
++from openpyxl.styles import Alignment, Border, Color, Font, PatternFill, Side
++from openpyxl.utils import get_column_letter
++from openpyxl.worksheet.page import PageMargins
++from openpyxl.worksheet.worksheet import Worksheet
++
++from .model import (
++    Block,
++    BorderSide,
++    CellBorders,
++    DocModel,
++    LineBreak,
++    PageBreakInline,
++    Paragraph,
++    Run,
++    Table,
++    TableCell,
++)
++
++# --------------------------------------------------------------------------
++# Константы и отображения стилей
++# --------------------------------------------------------------------------
++
++_DEFAULT_FONT_NAME = "Calibri"
++_DEFAULT_FONT_SIZE = 11.0
++_DEFAULT_COL_WIDTH_PT = 72.0
++_MIN_COL_WIDTH_XL = 4.0
++_MAX_COL_WIDTH_XL = 120.0
++_MIN_ROW_HEIGHT_PT = 15.0
++_MAX_ROW_HEIGHT_PT = 409.0  # жёсткий предел Excel
++
++_SAFE_LINK_PREFIXES = ("http://", "https://", "mailto:", "#")
++_SHEET_BAD_CHARS = re.compile(r"[\\/*?:\[\]]")
++
++_DOUBLE_STYLES = {"double"}
++_DASHED_STYLES = {"dashed", "dashSmallGap", "dashDotStroked"}
++_DOTTED_STYLES = {"dotted"}
++_DASHDOT_STYLES = {"dashDot", "dotDash"}
++_DASHDOTDOT_STYLES = {"dashDotDot", "dotDotDash"}
++_NONE_STYLES = {"none", "nil", ""}
++
++_ALIGN_MAP = {
++    "left": "left",
++    "center": "center",
++    "right": "right",
++    "justify": "justify",
++}
++_VALIGN_MAP = {
++    "top": "top",
++    "center": "center",
++    "bottom": "bottom",
++}
++
++_NUMBER_RE = re.compile(r"^([+-])?(\d+(?:[\s\u00a0\u202f]\d{3})*)(?:([.,])(\d+))?\s*(%)?$")
++_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
++_HEX6_CHARS = frozenset("0123456789abcdefABCDEF")
++
++
++# --------------------------------------------------------------------------
++# Вспомогательные преобразователи
++# --------------------------------------------------------------------------
++
++
++def _clean_hex(color: str | None) -> str | None:
++    if not color:
++        return None
++    val = color.strip().lstrip("#")
++    if len(val) == 6 and all(ch in _HEX6_CHARS for ch in val):
++        return val.upper()
++    return None
++
++
++def _pt_to_xl_width(width_pt: float) -> float:
++    """Переводит ширину столбца из пунктов (pt) в единицы ширины Excel."""
++    if width_pt <= 0:
++        return _MIN_COL_WIDTH_XL
++    # При стандартном шрифте Calibri 11 pt: ~1 знак ≈ 5.1–5.3 pt + отступы
++    est = width_pt * 0.195 + 0.7
++    return round(max(_MIN_COL_WIDTH_XL, min(_MAX_COL_WIDTH_XL, est)), 2)
++
++
++def _sanitize_sheet_title(raw: str, used: set[str], fallback: str = "Лист") -> str:
++    cleaned = _SHEET_BAD_CHARS.sub(" ", (raw or "").strip())
++    cleaned = re.sub(r"\s+", " ", cleaned).strip(" '")
++    if not cleaned:
++        cleaned = fallback
++    base = cleaned[:31]
++    candidate = base
++    idx = 2
++    while candidate.lower() in used:
++        suffix = f" ({idx})"
++        candidate = f"{base[:31 - len(suffix)]}{suffix}"
++        idx += 1
++    used.add(candidate.lower())
++    return candidate
++
++
++def _map_border_side(side: BorderSide | None) -> Side:
++    if side is None:
++        return Side()
++    st = (side.style or "").lower()
++    if st in _NONE_STYLES:
++        return Side()
++    size_pt = side.size_pt or 0.5
++    if st in _DOUBLE_STYLES:
++        xl_style = "double"
++    elif st in _DOTTED_STYLES:
++        xl_style = "dotted"
++    elif st in _DASHDOTDOT_STYLES:
++        xl_style = "dashDotDot"
++    elif st in _DASHDOT_STYLES:
++        xl_style = "dashDot"
++    elif st in _DASHED_STYLES:
++        xl_style = "mediumDashed" if size_pt >= 1.5 else "dashed"
++    elif st == "thick" or size_pt >= 2.25:
++        xl_style = "thick"
++    elif size_pt >= 1.25:
++        xl_style = "medium"
++    elif size_pt <= 0.25 and st == "hairline":
++        xl_style = "hair"
++    else:
++        xl_style = "thin"
++    hex_color = _clean_hex(side.color_hex) or "000000"
++    return Side(style=xl_style, color=Color(rgb=f"FF{hex_color}"))
++
++
++def _resolve_cell_borders(
++    table: Table,
++    cell: TableCell,
++    r_idx: int,
++    c_start: int,
++    c_end: int,
++    row_count: int,
++    col_count: int,
++) -> Border:
++    tb: CellBorders | None = table.borders
++    cb: CellBorders | None = cell.borders
++
++    default_top = tb.top if (tb and r_idx == 0) else table.inside_h
++    default_bottom = tb.bottom if (tb and r_idx == row_count - 1) else table.inside_h
++    default_left = tb.left if (tb and c_start == 0) else table.inside_v
++    default_right = tb.right if (tb and c_end == col_count - 1) else table.inside_v
++
++    top = cb.top if (cb and cb.top is not None) else default_top
++    bottom = cb.bottom if (cb and cb.bottom is not None) else default_bottom
++    left = cb.left if (cb and cb.left is not None) else default_left
++    right = cb.right if (cb and cb.right is not None) else default_right
++
++    return Border(
++        top=_map_border_side(top),
++        bottom=_map_border_side(bottom),
++        left=_map_border_side(left),
++        right=_map_border_side(right),
++    )
++
++
++def _flatten_paragraphs(blocks: list[Block]) -> list[Paragraph]:
++    paras: list[Paragraph] = []
++    for block in blocks:
++        if isinstance(block, Paragraph):
++            paras.append(block)
++        elif isinstance(block, Table):
++            # Вложенная таблица: аккуратно разворачиваем строки в текст ячейки
++            for row in block.rows:
++                row_texts: list[str] = []
++                for sub_cell in row.cells:
++                    if sub_cell.is_merge_continuation:
++                        continue
++                    sub_lines = [
++                        _paragraph_plain_text(p) for p in _flatten_paragraphs(sub_cell.blocks)
++                    ]
++                    joined = " ".join(s for s in sub_lines if s.strip())
++                    if joined:
++                        row_texts.append(joined)
++                if row_texts:
++                    paras.append(Paragraph(items=[Run(text=" | ".join(row_texts))]))
++    return paras
++
++
++def _paragraph_plain_text(para: Paragraph) -> str:
++    parts: list[str] = []
++    if para.list_info is not None:
++        parts.append(f"{para.list_info.marker_text} ")
++    for item in para.items:
++        if isinstance(item, Run):
++            parts.append(item.text)
++        elif isinstance(item, (LineBreak, PageBreakInline)):
++            parts.append("\n")
++    return "".join(parts)
++
++
++def _extract_runs(paras: list[Paragraph]) -> tuple[str, list[Run], str | None]:
++    """Собирает плоский текст, список Run с учётом переносов и первую безопасную ссылку."""
++    flat_runs: list[Run] = []
++    first_link: str | None = None
++    for p_idx, para in enumerate(paras):
++        if p_idx > 0:
++            flat_runs.append(Run(text="\n"))
++        if para.list_info is not None:
++            marker_template = next((it for it in para.items if isinstance(it, Run)), None)
++            flat_runs.append(
++                Run(
++                    text=f"{para.list_info.marker_text} ",
++                    font_name=marker_template.font_name if marker_template else _DEFAULT_FONT_NAME,
++                    font_size_pt=(
++                        marker_template.font_size_pt if marker_template else _DEFAULT_FONT_SIZE
++                    ),
++                    color_hex=marker_template.color_hex if marker_template else None,
++                )
++            )
++        for item in para.items:
++            if isinstance(item, Run):
++                if item.text:
++                    flat_runs.append(item)
++                if first_link is None and item.hyperlink_url:
++                    low = item.hyperlink_url.strip().lower()
++                    if low.startswith(_SAFE_LINK_PREFIXES):
++                        first_link = item.hyperlink_url.strip()
++            elif isinstance(item, (LineBreak, PageBreakInline)):
++                flat_runs.append(Run(text="\n"))
++    text = "".join(r.text for r in flat_runs)
++    return text, flat_runs, first_link
++
++
++def _run_style_key(r: Run) -> tuple:
++    return (
++        r.font_name or _DEFAULT_FONT_NAME,
++        round(r.font_size_pt or _DEFAULT_FONT_SIZE, 1),
++        bool(r.bold),
++        bool(r.italic),
++        bool(r.underline),
++        bool(r.strike),
++        _clean_hex(r.color_hex) or "",
++    )
++
++
++def _dominant_run(runs: list[Run]) -> Run:
++    weights: dict[tuple, tuple[int, Run]] = {}
++    for r in runs:
++        if not r.text.strip():
++            continue
++        key = _run_style_key(r)
++        prev_w, prev_r = weights.get(key, (0, r))
++        weights[key] = (prev_w + len(r.text), prev_r)
++    if not weights:
++        return runs[0] if runs else Run(text="")
++    return max(weights.values(), key=lambda pair: pair[0])[1]
++
++
++def _make_font(r: Run) -> Font:
++    color_hex = _clean_hex(r.color_hex)
++    return Font(
++        name=r.font_name or _DEFAULT_FONT_NAME,
++        size=round(r.font_size_pt or _DEFAULT_FONT_SIZE, 1),
++        bold=bool(r.bold),
++        italic=bool(r.italic),
++        underline="single" if r.underline else None,
++        strike=bool(r.strike),
++        color=Color(rgb=f"FF{color_hex}") if color_hex else None,
++    )
++
++
++def _make_rich_text(runs: list[Run]) -> CellRichText | None:
++    non_empty = [r for r in runs if r.text]
++    if len(non_empty) <= 1:
++        return None
++    visible = [r for r in non_empty if r.text.strip()]
++    if len({_run_style_key(r) for r in visible}) <= 1:
++        return None
++    rt = CellRichText()
++    for r in non_empty:
++        color_hex = _clean_hex(r.color_hex)
++        inl = InlineFont(
++            rFont=r.font_name or _DEFAULT_FONT_NAME,
++            sz=round(r.font_size_pt or _DEFAULT_FONT_SIZE, 1),
++            b=bool(r.bold),
++            i=bool(r.italic),
++            u="single" if r.underline else None,
++            strike=bool(r.strike),
++            color=Color(rgb=f"FF{color_hex}") if color_hex else None,
++        )
++        rt.append(TextBlock(inl, r.text))
++    return rt
++
++
++def _parse_numeric(text: str) -> tuple[int | float | None, str | None]:
++    """Безопасно распознаёт числа и проценты, не портя коды и ведущие нули."""
++    stripped = text.strip()
++    if not stripped or "\n" in stripped:
++        return None, None
++    match = _NUMBER_RE.match(stripped)
++    if not match:
++        return None, None
++    sign, int_part, sep, frac_part, pct = match.groups()
++    has_sep = any(ch in int_part for ch in (" ", "\u00a0", "\u202f"))
++    digits_int = re.sub(r"[\s\u00a0\u202f]", "", int_part)
++    # Коды с ведущим нулём (00123) и длинные идентификаторы (>15 знаков) оставляем текстом
++    if len(digits_int) > 1 and digits_int.startswith("0"):
++        return None, None
++    if len(digits_int) + len(frac_part or "") > 15:
++        return None, None
++    # Телефоны / коды с ведущим «+» без разделителя тысяч оставляем строкой
++    if sign == "+" and not has_sep and not frac_part and not pct:
++        return None, None
++
++    num_str = f"{sign or ''}{digits_int}" + (f".{frac_part}" if frac_part is not None else "")
++    try:
++        val: int | float = float(num_str) if frac_part is not None else int(num_str)
++    except ValueError:
++        return None, None
++
++    if pct:
++        val = val / 100.0
++        if frac_part:
++            zeros = "0" * min(len(frac_part), 4)
++            return val, f"0.{zeros}%"
++        return val, "0%"
++
++    if frac_part is not None:
++        zeros = "0" * min(len(frac_part), 6)
++        fmt = f"#,##0.{zeros}" if (has_sep or abs(val) >= 1000) else f"0.{zeros}"
++        return val, fmt
++
++    fmt = "#,##0" if has_sep else "0"
++    return val, fmt
++
++
++def _estimate_row_height_pt(text: str, col_width_pt: float, font_size_pt: float) -> float:
++    if not text:
++        return _MIN_ROW_HEIGHT_PT
++    usable_width = max(18.0, col_width_pt - 6.0)
++    # Средняя ширина символа ~0.52 от кегля шрифта
++    chars_per_line = max(4, int(usable_width / max(4.0, font_size_pt * 0.52)))
++    total_lines = 0
++    for line in text.split("\n"):
++        if not line:
++            total_lines += 1
++        else:
++            total_lines += max(1, math.ceil(len(line) / chars_per_line))
++    height = total_lines * (font_size_pt * 1.38) + 5.0
++    return round(max(_MIN_ROW_HEIGHT_PT, min(_MAX_ROW_HEIGHT_PT, height)), 1)
++
++
++def _apply_page_setup(ws: Worksheet, model: DocModel) -> None:
++    if not model.sections:
++        return
++    sec = model.sections[0]
++    ws.page_setup.orientation = (
++        ws.ORIENTATION_LANDSCAPE
++        if sec.page_width_pt > sec.page_height_pt
++        else ws.ORIENTATION_PORTRAIT
++    )
++    max_side = max(sec.page_width_pt, sec.page_height_pt)
++    if 820 <= max_side <= 860:
++        ws.page_setup.paperSize = ws.PAPERSIZE_A4
++    else:
++        ws.page_setup.paperSize = ws.PAPERSIZE_LETTER
++    ws.sheet_properties.pageSetUpPr.fitToPage = True
++    ws.page_setup.fitToWidth = 1
++    ws.page_setup.fitToHeight = 0
++    ws.page_margins = PageMargins(
++        left=max(0.2, sec.margin_left_pt / 72.0),
++        right=max(0.2, sec.margin_right_pt / 72.0),
++        top=max(0.25, sec.margin_top_pt / 72.0),
++        bottom=max(0.25, sec.margin_bottom_pt / 72.0),
++        header=max(0.15, sec.header_distance_pt / 72.0),
++        footer=max(0.15, sec.footer_distance_pt / 72.0),
++    )
++
++
++def _write_cell_value(
++    xl_cell,
++    text: str,
++    runs: list[Run],
++    link: str | None,
++) -> None:
++    num_val, num_fmt = _parse_numeric(text)
++    if num_val is not None:
++        xl_cell.value = num_val
++        if num_fmt:
++            xl_cell.number_format = num_fmt
++    elif text and text[0] in _FORMULA_PREFIXES:
++        # Защита от инъекции формул: строка сохраняется строго как текст
++        xl_cell.value = text
++        xl_cell.data_type = "s"
++        xl_cell.number_format = "@"
++    else:
++        rich = _make_rich_text(runs)
++        xl_cell.value = rich if rich is not None else text
++
++    if link and text.strip():
++        xl_cell.hyperlink = link
++
++
++# --------------------------------------------------------------------------
++# Запись таблиц и абзацев
++# --------------------------------------------------------------------------
++
++
++def _table_grid_info(table: Table) -> tuple[int, list[float]]:
++    max_cols = max((sum(c.col_span for c in row.cells) for row in table.rows), default=0)
++    col_count = max(max_cols, len(table.col_widths_pt), 1)
++    widths = list(table.col_widths_pt)
++    if len(widths) < col_count:
++        widths.extend([_DEFAULT_COL_WIDTH_PT] * (col_count - len(widths)))
++    return col_count, widths[:col_count]
++
++
++def _write_table_at(
++    ws: Worksheet,
++    table: Table,
++    start_row: int,
++    col_widths_acc: dict[int, float],
++) -> int:
++    """Записывает таблицу начиная с `start_row`. Возвращает следующую свободную строку."""
++    if not table.rows:
++        return start_row
++
++    col_count, widths = _table_grid_info(table)
++    row_count = len(table.rows)
++    for c_idx, w_pt in enumerate(widths, start=1):
++        prev = col_widths_acc.get(c_idx, 0.0)
++        if w_pt > prev:
++            col_widths_acc[c_idx] = w_pt
++
++    # 1) Собираем сетку ячеек и диапазоны вертикальных объединений
++    #    placed[(r, c_start)] = (cell, c_span, r_span)
++    grid_owner: dict[tuple[int, int], tuple[int, int]] = {}
++    placed_spans: dict[tuple[int, int], tuple[TableCell, int, int]] = {}
++
++    for r_idx, row in enumerate(table.rows):
++        c_idx = 0
++        for cell in row.cells:
++            span = max(1, cell.col_span)
++            if cell.is_merge_continuation:
++                owner = grid_owner.get((r_idx - 1, c_idx))
++                if owner is not None:
++                    o_r, o_c = owner
++                    o_cell, o_cs, o_rs = placed_spans[owner]
++                    placed_spans[owner] = (o_cell, o_cs, max(o_rs, r_idx - o_r + 1))
++                    for cc in range(c_idx, c_idx + span):
++                        grid_owner[(r_idx, cc)] = owner
++                    c_idx += span
++                    continue
++            owner = (r_idx, c_idx)
++            placed_spans[owner] = (cell, span, 1)
++            for cc in range(c_idx, c_idx + span):
++                grid_owner[(r_idx, cc)] = owner
++            c_idx += span
++
++    # 2) Записываем значения, стили, границы и выполняем merge_cells
++    row_est_heights: dict[int, float] = {}
++    for (r_idx, c_idx), (cell, c_span, r_span) in placed_spans.items():
++        xl_r1 = start_row + r_idx
++        xl_c1 = c_idx + 1
++        xl_r2 = xl_r1 + r_span - 1
++        xl_c2 = xl_c1 + c_span - 1
++
++        paras = _flatten_paragraphs(cell.blocks)
++        text, runs, link = _extract_runs(paras)
++        dom_run = _dominant_run(runs)
++
++        # Заливка: приоритет ячейки -> стиля таблицы -> подсветки текста
++        fill_hex = _clean_hex(cell.shading_hex) or _clean_hex(table.default_shading_hex)
++        if not fill_hex:
++            hl = _clean_hex(dom_run.highlight_hex)
++            if hl:
++                fill_hex = hl
++        fill = PatternFill("solid", start_color=fill_hex, end_color=fill_hex) if fill_hex else None
++
++        # Выравнивание
++        h_align = _ALIGN_MAP.get(paras[0].alignment, "left") if paras else "left"
++        v_align = _VALIGN_MAP.get(cell.v_align or "", "center")
++        alignment = Alignment(horizontal=h_align, vertical=v_align, wrap_text=True)
++
++        # Шрифт
++        font = _make_font(dom_run)
++        if link:
++            font = Font(
++                name=font.name,
++                size=font.size,
++                bold=font.bold,
++                italic=font.italic,
++                underline="single",
++                strike=font.strike,
++                color=font.color if dom_run.color_hex else Color(rgb="FF0563C1"),
++            )
++
++        top_left = ws.cell(row=xl_r1, column=xl_c1)
++        _write_cell_value(top_left, text, runs, link)
++        top_left.font = font
++        top_left.alignment = alignment
++        if fill is not None:
++            top_left.fill = fill
++
++        # Границы и заливка на ВСЕ ячейки объединённого диапазона
++        for rr in range(xl_r1, xl_r2 + 1):
++            for cc in range(xl_c1, xl_c2 + 1):
++                target = ws.cell(row=rr, column=cc)
++                if fill is not None:
++                    target.fill = fill
++                target.border = _resolve_cell_borders(
++                    table,
++                    cell,
++                    rr - start_row,
++                    cc - 1,
++                    cc - 1,
++                    row_count,
++                    col_count,
++                )
++
++        if xl_r2 > xl_r1 or xl_c2 > xl_c1:
++            ws.merge_cells(
++                start_row=xl_r1,
++                start_column=xl_c1,
++                end_row=xl_r2,
++                end_column=xl_c2,
++            )
++
++        # Расчёт высоты строки (только для однострочных или по доле на каждую строку)
++        span_width_pt = sum(widths[c_idx : c_idx + c_span])
++        est_h = _estimate_row_height_pt(text, span_width_pt, dom_run.font_size_pt or 11.0)
++        per_row = est_h / r_span
++        for rr in range(r_idx, r_idx + r_span):
++            row_est_heights[rr] = max(row_est_heights.get(rr, _MIN_ROW_HEIGHT_PT), per_row)
++
++    # 3) Проставляем высоты строк (explicit w:trHeight имеет приоритет)
++    for r_idx, row in enumerate(table.rows):
++        xl_r = start_row + r_idx
++        est = row_est_heights.get(r_idx, _MIN_ROW_HEIGHT_PT)
++        if row.height_pt and row.height_pt > 0:
++            ws.row_dimensions[xl_r].height = round(
++                min(_MAX_ROW_HEIGHT_PT, max(row.height_pt, est * 0.9)), 1
++            )
++        else:
++            ws.row_dimensions[xl_r].height = est
++
++    return start_row + row_count
++
++
++def _write_paragraph_row(
++    ws: Worksheet,
++    para: Paragraph,
++    row_num: int,
++    span_cols: int,
++    total_width_pt: float,
++) -> bool:
++    text, runs, link = _extract_runs([para])
++    if not text.strip():
++        return False
++    dom_run = _dominant_run(runs)
++    cell = ws.cell(row=row_num, column=1)
++    _write_cell_value(cell, text, runs, link)
++    cell.font = _make_font(dom_run)
++    cell.alignment = Alignment(
++        horizontal=_ALIGN_MAP.get(para.alignment, "left"),
++        vertical="center",
++        wrap_text=True,
++    )
++    hl = _clean_hex(dom_run.highlight_hex)
++    if hl:
++        cell.fill = PatternFill("solid", start_color=hl, end_color=hl)
++    if span_cols > 1:
++        ws.merge_cells(start_row=row_num, start_column=1, end_row=row_num, end_column=span_cols)
++    ws.row_dimensions[row_num].height = _estimate_row_height_pt(
++        text, total_width_pt, dom_run.font_size_pt or 11.0
++    )
++    return True
++
++
++def _apply_column_widths(ws: Worksheet, col_widths_acc: dict[int, float]) -> None:
++    for c_idx, w_pt in col_widths_acc.items():
++        ws.column_dimensions[get_column_letter(c_idx)].width = _pt_to_xl_width(w_pt)
++
++
++def _table_count_and_max_cols(model: DocModel) -> tuple[int, int, float]:
++    table_count = 0
++    max_cols = 1
++    max_total_w = 450.0
++    for sec in model.sections:
++        for block in sec.blocks:
++            if isinstance(block, Table) and block.rows:
++                table_count += 1
++                c_count, widths = _table_grid_info(block)
++                max_cols = max(max_cols, c_count)
++                max_total_w = max(max_total_w, sum(widths))
++    return table_count, max_cols, max_total_w
++
++
++# --------------------------------------------------------------------------
++# Публичная точка входа
++# --------------------------------------------------------------------------
++
++
++def render(
++    model: DocModel,
++    dst: Path,
++    *,
++    sheet_per_table: bool = False,
++) -> None:
++    """Сохраняет `DocModel` в файл `.xlsx` по пути `dst`."""
++    wb = Workbook()
++    if model.title:
++        wb.properties.title = model.title
++    used_names: set[str] = set()
++    table_count, max_cols, max_total_w = _table_count_and_max_cols(model)
++
++    if sheet_per_table and table_count > 0:
++        first_sheet = True
++        t_idx = 0
++        leading_paras: list[Paragraph] = []
++        for sec in model.sections:
++            for block in sec.blocks:
++                if isinstance(block, Paragraph):
++                    if _paragraph_plain_text(block).strip():
++                        leading_paras.append(block)
++                elif isinstance(block, Table) and block.rows:
++                    t_idx += 1
++                    title = _sanitize_sheet_title(f"Таблица {t_idx}", used_names)
++                    if first_sheet:
++                        ws = wb.active
++                        ws.title = title
++                        first_sheet = False
++                    else:
++                        ws = wb.create_sheet(title=title)
++                    _apply_page_setup(ws, model)
++                    c_count, widths = _table_grid_info(block)
++                    col_widths_acc: dict[int, float] = {}
++                    row_cursor = 1
++                    for p in leading_paras:
++                        if _write_paragraph_row(ws, p, row_cursor, c_count, sum(widths)):
++                            row_cursor += 1
++                    leading_paras.clear()
++                    _write_table_at(ws, block, row_cursor, col_widths_acc)
++                    _apply_column_widths(ws, col_widths_acc)
++                    if block.rows and block.rows[0].is_header:
++                        ws.freeze_panes = ws.cell(row=row_cursor + 1, column=1)
++        if leading_paras and not first_sheet:
++            ws = wb.create_sheet(title=_sanitize_sheet_title("Текст", used_names))
++            _apply_page_setup(ws, model)
++            row_cursor = 1
++            for p in leading_paras:
++                if _write_paragraph_row(ws, p, row_cursor, 1, max_total_w):
++                    row_cursor += 1
++            ws.column_dimensions["A"].width = _pt_to_xl_width(max_total_w)
++    else:
++        ws = wb.active
++        ws.title = _sanitize_sheet_title(model.title or "Документ", used_names, fallback="Документ")
++        _apply_page_setup(ws, model)
++        col_widths_acc = {}
++        row_cursor = 1
++        wrote_any = False
++
++        for sec in model.sections:
++            for block in sec.blocks:
++                if isinstance(block, Paragraph):
++                    if _write_paragraph_row(ws, block, row_cursor, max_cols, max_total_w):
++                        row_cursor += 1
++                        wrote_any = True
++                elif isinstance(block, Table) and block.rows:
++                    if wrote_any and row_cursor > 1:
++                        row_cursor += 1
++                    row_cursor = _write_table_at(ws, block, row_cursor, col_widths_acc)
++                    wrote_any = True
++
++        if col_widths_acc:
++            _apply_column_widths(ws, col_widths_acc)
++        elif wrote_any:
++            ws.column_dimensions["A"].width = _pt_to_xl_width(max_total_w)
++
++    dst.parent.mkdir(parents=True, exist_ok=True)
++    wb.save(str(dst))
+diff --git a/pyproject.toml b/pyproject.toml
+index ffc3f9c..9298253 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -25,6 +25,7 @@ dependencies = [
+     "PySide6>=6.7,<7",
+     "reportlab==5.0.1",
+     "pillow>=10",
++    "openpyxl==3.1.5",
+     "numpy==1.26.4",   # requis par pdf2docx ; 1.26.x = série éprouvée avec PyInstaller
+ ]
+ 
+diff --git a/requirements.txt b/requirements.txt
+index 5751175..ee0452e 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -8,6 +8,7 @@ defusedxml==0.7.1  # parsing XML durci (anti-billion-laughs)
+ PySide6==6.8.1
+ reportlab==5.0.1   # moteur de rendu DOCX -> PDF, 100% Python (BSD)
+ pillow>=10         # décodage des images du DOCX + rendu dans le PDF
++openpyxl==3.1.5    # экспорт таблиц из DocModel в Excel (.xlsx), чистый Python (MIT)
+ 
+ # numpy est REQUIS : dépendance transitive de pdf2docx (PDF -> DOCX). Épinglé
+ # à la dernière 1.26.x, la série la mieux éprouvée avec PyInstaller ; numpy 2.x
+diff --git a/tests/test_colibri_converter.py b/tests/test_colibri_converter.py
+index 5baf8a5..4c2c1d9 100644
+--- a/tests/test_colibri_converter.py
++++ b/tests/test_colibri_converter.py
+@@ -685,3 +685,149 @@ def test_rendu_isole_timeout():
+     with pytest.raises(WorkerFailed):
+         run_isolated(_hang_forever, (1, 2), timeout=2)
+     assert time.monotonic() - started < 30
++
++
++# ---------------------------------------------------------------- экспорт XLSX
++
++
++def test_docx_to_xlsx_styles_merges_and_types(tmp_path):
++    docx_mod = pytest.importorskip("docx")
++    openpyxl = pytest.importorskip("openpyxl")
++    from docx.oxml import parse_xml
++    from docx.oxml.ns import nsdecls, qn
++    from docx.shared import RGBColor
++
++    d = docx_mod.Document()
++    d.add_heading("Сводный отчёт", level=1)
++
++    tbl = d.add_table(rows=4, cols=3)
++    # Объединение по горизонтали в шапке
++    tbl.cell(0, 0).merge(tbl.cell(0, 1))
++    hdr_run = tbl.cell(0, 0).paragraphs[0].add_run("Наименование")
++    hdr_run.bold = True
++    hdr_run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
++    tbl.cell(0, 0)._tc.get_or_add_tcPr().append(
++        parse_xml(f'<w:shd {nsdecls("w")} w:fill="1F4E78"/>')
++    )
++    tbl.cell(0, 2).text = "Сумма"
++    tbl.cell(0, 2)._tc.get_or_add_tcPr().append(
++        parse_xml(f'<w:shd {nsdecls("w")} w:fill="1F4E78"/>')
++    )
++
++    # Вертикальное объединение
++    tbl.cell(1, 0).text = "Группа А"
++    tbl.cell(1, 0).merge(tbl.cell(2, 0))
++    tbl.cell(1, 1).text = "Позиция 1"
++    tbl.cell(1, 2).text = "1 250,50"
++    tbl.cell(2, 1).text = "Код"
++    tbl.cell(2, 2).text = "00123"
++
++    # Попытка инъекции формулы — должна остаться безопасной строкой
++    tbl.cell(3, 0).text = "=cmd|' /C calc'!A0"
++    tbl.cell(3, 1).text = "Доля"
++    tbl.cell(3, 2).text = "12,5%"
++
++    # Граница вокруг ячейки (0, 2)
++    tbl.cell(0, 2)._tc.get_or_add_tcPr().append(
++        parse_xml(
++            f'<w:tcBorders {nsdecls("w")}>'
++            '<w:bottom w:val="single" w:sz="12" w:color="333333"/>'
++            "</w:tcBorders>"
++        )
++    )
++
++    # Фиксированные ширины колонок
++    grid = tbl._tbl.find(qn("w:tblGrid"))
++    if grid is not None:
++        widths_twips = ("2800", "3600", "2000")
++        for col_el, tw in zip(grid.findall(qn("w:gridCol")), widths_twips):
++            col_el.set(qn("w:w"), tw)
++
++    src = tmp_path / "report.docx"
++    d.save(src)
++
++    result = engine.docx_to_xlsx(src)
++    assert result.output.is_file()
++    assert result.output.suffix == ".xlsx"
++
++    wb = openpyxl.load_workbook(result.output)
++    ws = wb.active
++
++    # Заголовок в первой строке
++    assert ws["A1"].value == "Сводный отчёт"
++
++    # Проверяем объединения (таблица начинается с 3-й строки: заголовок + пустая строка)
++    merged = {str(r) for r in ws.merged_cells.ranges}
++    assert "A3:B3" in merged
++    assert "A4:A5" in merged
++
++    # Заливка и жирный шрифт в шапке
++    assert ws["A3"].fill.start_color.rgb.endswith("1F4E78")
++    assert ws["A3"].font.bold is True
++
++    # Число, ведущий нуль и процент
++    assert ws["C4"].value == pytest.approx(1250.5)
++    assert ws["C5"].value == "00123"
++    assert ws["C6"].value == pytest.approx(0.125)
++    assert "%" in (ws["C6"].number_format or "")
++
++    # Защита от инъекции формул
++    assert ws["A6"].data_type == "s"
++    assert ws["A6"].value == "=cmd|' /C calc'!A0"
++
++    # Граница в шапке
++    assert ws["C3"].border.bottom.style is not None
++
++    # Пропорциональные ширины столбцов
++    assert ws.column_dimensions["B"].width > ws.column_dimensions["C"].width
++
++
++def test_docx_to_xlsx_sheet_per_table(tmp_path):
++    docx_mod = pytest.importorskip("docx")
++    openpyxl = pytest.importorskip("openpyxl")
++
++    d = docx_mod.Document()
++    t1 = d.add_table(rows=1, cols=2)
++    t1.cell(0, 0).text = "T1-A"
++    t1.cell(0, 1).text = "T1-B"
++    d.add_paragraph("Разделитель")
++    t2 = d.add_table(rows=1, cols=2)
++    t2.cell(0, 0).text = "T2-A"
++    t2.cell(0, 1).text = "T2-B"
++
++    src = tmp_path / "multi.docx"
++    d.save(src)
++
++    result = engine.docx_to_xlsx(src, sheet_per_table=True)
++    wb = openpyxl.load_workbook(result.output)
++    assert wb.sheetnames == ["Таблица 1", "Таблица 2"]
++    assert wb["Таблица 1"]["A1"].value == "T1-A"
++    assert wb["Таблица 2"]["A1"].value == "Разделитель"
++    assert wb["Таблица 2"]["A2"].value == "T2-A"
++
++
++def test_convert_dispatch_to_xlsx(tmp_path):
++    docx_mod = pytest.importorskip("docx")
++    openpyxl = pytest.importorskip("openpyxl")
++
++    d = docx_mod.Document()
++    t = d.add_table(rows=1, cols=1)
++    t.cell(0, 0).text = "Проверка маршрутизации"
++    src = tmp_path / "dispatch.docx"
++    d.save(src)
++
++    res = engine.convert(src, output_format="xlsx")
++    assert res.output.suffix == ".xlsx"
++    wb = openpyxl.load_workbook(res.output)
++    assert wb.active["A1"].value == "Проверка маршрутизации"
++
++
++def test_xlsx_imports_and_russian_cli():
++    import colibri_converter.cli as cli_mod
++    import colibri_converter.render.xlsx_writer  # noqa: F401
++
++    parser = cli_mod.build_parser()
++    args = parser.parse_args(["--to", "xlsx", "--sheet-per-table", "demo.docx"])
++    assert args.output_format == "xlsx"
++    assert args.sheet_per_table is True
++    assert args.ocr_lang == "rus+eng"

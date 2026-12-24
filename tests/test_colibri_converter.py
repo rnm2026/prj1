@@ -685,3 +685,149 @@ def test_rendu_isole_timeout():
     with pytest.raises(WorkerFailed):
         run_isolated(_hang_forever, (1, 2), timeout=2)
     assert time.monotonic() - started < 30
+
+
+# ---------------------------------------------------------------- экспорт XLSX
+
+
+def test_docx_to_xlsx_styles_merges_and_types(tmp_path):
+    docx_mod = pytest.importorskip("docx")
+    openpyxl = pytest.importorskip("openpyxl")
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls, qn
+    from docx.shared import RGBColor
+
+    d = docx_mod.Document()
+    d.add_heading("Сводный отчёт", level=1)
+
+    tbl = d.add_table(rows=4, cols=3)
+    # Объединение по горизонтали в шапке
+    tbl.cell(0, 0).merge(tbl.cell(0, 1))
+    hdr_run = tbl.cell(0, 0).paragraphs[0].add_run("Наименование")
+    hdr_run.bold = True
+    hdr_run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+    tbl.cell(0, 0)._tc.get_or_add_tcPr().append(
+        parse_xml(f'<w:shd {nsdecls("w")} w:fill="1F4E78"/>')
+    )
+    tbl.cell(0, 2).text = "Сумма"
+    tbl.cell(0, 2)._tc.get_or_add_tcPr().append(
+        parse_xml(f'<w:shd {nsdecls("w")} w:fill="1F4E78"/>')
+    )
+
+    # Вертикальное объединение
+    tbl.cell(1, 0).text = "Группа А"
+    tbl.cell(1, 0).merge(tbl.cell(2, 0))
+    tbl.cell(1, 1).text = "Позиция 1"
+    tbl.cell(1, 2).text = "1 250,50"
+    tbl.cell(2, 1).text = "Код"
+    tbl.cell(2, 2).text = "00123"
+
+    # Попытка инъекции формулы — должна остаться безопасной строкой
+    tbl.cell(3, 0).text = "=cmd|' /C calc'!A0"
+    tbl.cell(3, 1).text = "Доля"
+    tbl.cell(3, 2).text = "12,5%"
+
+    # Граница вокруг ячейки (0, 2)
+    tbl.cell(0, 2)._tc.get_or_add_tcPr().append(
+        parse_xml(
+            f'<w:tcBorders {nsdecls("w")}>'
+            '<w:bottom w:val="single" w:sz="12" w:color="333333"/>'
+            "</w:tcBorders>"
+        )
+    )
+
+    # Фиксированные ширины колонок
+    grid = tbl._tbl.find(qn("w:tblGrid"))
+    if grid is not None:
+        widths_twips = ("2800", "3600", "2000")
+        for col_el, tw in zip(grid.findall(qn("w:gridCol")), widths_twips):
+            col_el.set(qn("w:w"), tw)
+
+    src = tmp_path / "report.docx"
+    d.save(src)
+
+    result = engine.docx_to_xlsx(src)
+    assert result.output.is_file()
+    assert result.output.suffix == ".xlsx"
+
+    wb = openpyxl.load_workbook(result.output)
+    ws = wb.active
+
+    # Заголовок в первой строке
+    assert ws["A1"].value == "Сводный отчёт"
+
+    # Проверяем объединения (таблица начинается с 3-й строки: заголовок + пустая строка)
+    merged = {str(r) for r in ws.merged_cells.ranges}
+    assert "A3:B3" in merged
+    assert "A4:A5" in merged
+
+    # Заливка и жирный шрифт в шапке
+    assert ws["A3"].fill.start_color.rgb.endswith("1F4E78")
+    assert ws["A3"].font.bold is True
+
+    # Число, ведущий нуль и процент
+    assert ws["C4"].value == pytest.approx(1250.5)
+    assert ws["C5"].value == "00123"
+    assert ws["C6"].value == pytest.approx(0.125)
+    assert "%" in (ws["C6"].number_format or "")
+
+    # Защита от инъекции формул
+    assert ws["A6"].data_type == "s"
+    assert ws["A6"].value == "=cmd|' /C calc'!A0"
+
+    # Граница в шапке
+    assert ws["C3"].border.bottom.style is not None
+
+    # Пропорциональные ширины столбцов
+    assert ws.column_dimensions["B"].width > ws.column_dimensions["C"].width
+
+
+def test_docx_to_xlsx_sheet_per_table(tmp_path):
+    docx_mod = pytest.importorskip("docx")
+    openpyxl = pytest.importorskip("openpyxl")
+
+    d = docx_mod.Document()
+    t1 = d.add_table(rows=1, cols=2)
+    t1.cell(0, 0).text = "T1-A"
+    t1.cell(0, 1).text = "T1-B"
+    d.add_paragraph("Разделитель")
+    t2 = d.add_table(rows=1, cols=2)
+    t2.cell(0, 0).text = "T2-A"
+    t2.cell(0, 1).text = "T2-B"
+
+    src = tmp_path / "multi.docx"
+    d.save(src)
+
+    result = engine.docx_to_xlsx(src, sheet_per_table=True)
+    wb = openpyxl.load_workbook(result.output)
+    assert wb.sheetnames == ["Таблица 1", "Таблица 2"]
+    assert wb["Таблица 1"]["A1"].value == "T1-A"
+    assert wb["Таблица 2"]["A1"].value == "Разделитель"
+    assert wb["Таблица 2"]["A2"].value == "T2-A"
+
+
+def test_convert_dispatch_to_xlsx(tmp_path):
+    docx_mod = pytest.importorskip("docx")
+    openpyxl = pytest.importorskip("openpyxl")
+
+    d = docx_mod.Document()
+    t = d.add_table(rows=1, cols=1)
+    t.cell(0, 0).text = "Проверка маршрутизации"
+    src = tmp_path / "dispatch.docx"
+    d.save(src)
+
+    res = engine.convert(src, output_format="xlsx")
+    assert res.output.suffix == ".xlsx"
+    wb = openpyxl.load_workbook(res.output)
+    assert wb.active["A1"].value == "Проверка маршрутизации"
+
+
+def test_xlsx_imports_and_russian_cli():
+    import colibri_converter.cli as cli_mod
+    import colibri_converter.render.xlsx_writer  # noqa: F401
+
+    parser = cli_mod.build_parser()
+    args = parser.parse_args(["--to", "xlsx", "--sheet-per-table", "demo.docx"])
+    assert args.output_format == "xlsx"
+    assert args.sheet_per_table is True
+    assert args.ocr_lang == "rus+eng"
