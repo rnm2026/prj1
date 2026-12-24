@@ -5,7 +5,7 @@
 столбцов (в пунктах) для всех таблиц и не допускает слипания ячеек без границ:
   - уважает gridBefore / gridAfter и tblInd;
   - разбивает абзацы и широкие ячейки с табуляцией / 3+ пробелами по столбцам;
-  - сохраняет точные ширины столбцов (customWidth) и высоты строк (customHeight,
+  - сохраняет точные ширины столбцов и высоты строк (
     режимы exact / atLeast);
   - сохраняет горизонтальные и вертикальные объединения, границы, заливки,
     шрифты, цвета, выравнивание, гиперссылки, числа и защиту от формул.
@@ -711,7 +711,6 @@ def _write_table_at(
                 dim.height = round(min(_MAX_ROW_HEIGHT_PT, max(row.height_pt, est)), 1)
         else:
             dim.height = est
-        dim.customHeight = True
 
     return start_row + row_count
 
@@ -764,7 +763,6 @@ def _write_paragraph_row(
 
         dim = ws.row_dimensions[row_num]
         dim.height = max_h
-        dim.customHeight = True
         return True
 
     runs = segments[0]
@@ -799,7 +797,6 @@ def _write_paragraph_row(
         )
     dim = ws.row_dimensions[row_num]
     dim.height = _estimate_row_height_pt(full_text, total_w, dom_run.font_size_pt or 11.0)
-    dim.customHeight = True
     return True
 
 
@@ -810,7 +807,6 @@ def _apply_column_widths_from_edges(ws: Worksheet, edges: list[float]) -> None:
         width_pt = max(14.0, edges[idx + 1] - edges[idx])
         dim = ws.column_dimensions[get_column_letter(idx + 1)]
         dim.width = _pt_to_xl_width(width_pt)
-        dim.customWidth = True
 
 
 def _collect_tables_and_paras(model: DocModel) -> tuple[list[Table], list[Paragraph]]:

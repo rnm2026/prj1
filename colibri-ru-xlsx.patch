@@ -1177,10 +1177,10 @@ index 435325f..2ea422a 100644
 +    app._sigint_timer = heartbeat  # сохраняем ссылку от сборки мусора
 diff --git a/colibri_converter/render/html_writer.py b/colibri_converter/render/html_writer.py
 new file mode 100644
-index 0000000..81d6454
+index 0000000..98315e0
 --- /dev/null
 +++ b/colibri_converter/render/html_writer.py
-@@ -0,0 +1,736 @@
+@@ -0,0 +1,733 @@
 +"""Рендерер DocModel -> Office HTML и парсер HTML -> XLSX (openpyxl).
 +
 +Используется в режиме «DOCX -> HTML -> Excel»:
@@ -1880,7 +1880,6 @@ index 0000000..81d6454
 +                    xl_c += cs
 +                dim = ws.row_dimensions[xl_r]
 +                dim.height = round(min(_MAX_ROW_HEIGHT_PT, est_h), 1)
-+                dim.customHeight = True
 +
 +            for idx, w in enumerate(tbl["col_widths"], start=1):
 +                col_widths_pt[idx] = max(col_widths_pt.get(idx, 0.0), w)
@@ -1906,14 +1905,12 @@ index 0000000..81d6454
 +            xl_cell.alignment = Alignment(horizontal=h_align, vertical="center", wrap_text=True)
 +            dim = ws.row_dimensions[row_cursor]
 +            dim.height = _estimate_row_height_pt(txt, 480.0, float(font.size or 11.0))
-+            dim.customHeight = True
 +            row_cursor += 1
 +
 +    for c_idx in range(1, max_cols + 1):
 +        w_pt = col_widths_pt.get(c_idx, _DEFAULT_COL_WIDTH_PT)
 +        dim = ws.column_dimensions[get_column_letter(c_idx)]
 +        dim.width = _pt_to_xl_width(w_pt)
-+        dim.customWidth = True
 +
 +    dst_xlsx.parent.mkdir(parents=True, exist_ok=True)
 +    wb.save(str(dst_xlsx))
@@ -2835,10 +2832,10 @@ index 10163bd..cc7ee70 100644
 +    return _read_warnings(warnings_path)
 diff --git a/colibri_converter/render/xlsx_writer.py b/colibri_converter/render/xlsx_writer.py
 new file mode 100644
-index 0000000..401b4a6
+index 0000000..0163615
 --- /dev/null
 +++ b/colibri_converter/render/xlsx_writer.py
-@@ -0,0 +1,929 @@
+@@ -0,0 +1,925 @@
 +"""Рендерер внутреннего DocModel в настоящий файл Excel (.xlsx) на openpyxl.
 +
 +Потребляет ту же модель (model.py), что и pdf_writer.py, но сохраняет
@@ -2846,7 +2843,7 @@ index 0000000..401b4a6
 +столбцов (в пунктах) для всех таблиц и не допускает слипания ячеек без границ:
 +  - уважает gridBefore / gridAfter и tblInd;
 +  - разбивает абзацы и широкие ячейки с табуляцией / 3+ пробелами по столбцам;
-+  - сохраняет точные ширины столбцов (customWidth) и высоты строк (customHeight,
++  - сохраняет точные ширины столбцов и высоты строк (
 +    режимы exact / atLeast);
 +  - сохраняет горизонтальные и вертикальные объединения, границы, заливки,
 +    шрифты, цвета, выравнивание, гиперссылки, числа и защиту от формул.
@@ -3552,7 +3549,6 @@ index 0000000..401b4a6
 +                dim.height = round(min(_MAX_ROW_HEIGHT_PT, max(row.height_pt, est)), 1)
 +        else:
 +            dim.height = est
-+        dim.customHeight = True
 +
 +    return start_row + row_count
 +
@@ -3605,7 +3601,6 @@ index 0000000..401b4a6
 +
 +        dim = ws.row_dimensions[row_num]
 +        dim.height = max_h
-+        dim.customHeight = True
 +        return True
 +
 +    runs = segments[0]
@@ -3640,7 +3635,6 @@ index 0000000..401b4a6
 +        )
 +    dim = ws.row_dimensions[row_num]
 +    dim.height = _estimate_row_height_pt(full_text, total_w, dom_run.font_size_pt or 11.0)
-+    dim.customHeight = True
 +    return True
 +
 +
@@ -3651,7 +3645,6 @@ index 0000000..401b4a6
 +        width_pt = max(14.0, edges[idx + 1] - edges[idx])
 +        dim = ws.column_dimensions[get_column_letter(idx + 1)]
 +        dim.width = _pt_to_xl_width(width_pt)
-+        dim.customWidth = True
 +
 +
 +def _collect_tables_and_paras(model: DocModel) -> tuple[list[Table], list[Paragraph]]:

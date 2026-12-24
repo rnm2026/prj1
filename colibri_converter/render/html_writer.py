@@ -697,7 +697,6 @@ def html_to_xlsx(
                     xl_c += cs
                 dim = ws.row_dimensions[xl_r]
                 dim.height = round(min(_MAX_ROW_HEIGHT_PT, est_h), 1)
-                dim.customHeight = True
 
             for idx, w in enumerate(tbl["col_widths"], start=1):
                 col_widths_pt[idx] = max(col_widths_pt.get(idx, 0.0), w)
@@ -723,14 +722,12 @@ def html_to_xlsx(
             xl_cell.alignment = Alignment(horizontal=h_align, vertical="center", wrap_text=True)
             dim = ws.row_dimensions[row_cursor]
             dim.height = _estimate_row_height_pt(txt, 480.0, float(font.size or 11.0))
-            dim.customHeight = True
             row_cursor += 1
 
     for c_idx in range(1, max_cols + 1):
         w_pt = col_widths_pt.get(c_idx, _DEFAULT_COL_WIDTH_PT)
         dim = ws.column_dimensions[get_column_letter(c_idx)]
         dim.width = _pt_to_xl_width(w_pt)
-        dim.customWidth = True
 
     dst_xlsx.parent.mkdir(parents=True, exist_ok=True)
     wb.save(str(dst_xlsx))
