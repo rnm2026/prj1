@@ -133,11 +133,13 @@ class Worker(QObject):
         *,
         output_format: str = "auto",
         sheet_per_table: bool = False,
+        xlsx_engine: str = "builtin",
     ) -> None:
         super().__init__()
         self._files = files
         self._output_format = output_format
         self._sheet_per_table = sheet_per_table
+        self._xlsx_engine = xlsx_engine
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -156,6 +158,7 @@ class Worker(QObject):
                     if self._output_format == "xlsx":
                         kwargs["output_format"] = "xlsx"
                         kwargs["sheet_per_table"] = self._sheet_per_table
+                        kwargs["xlsx_engine"] = self._xlsx_engine
                     result = convert(src, **kwargs)
                     body = (
                         f'<div style="margin-bottom:6px">'
@@ -318,6 +321,38 @@ class MainWindow(QWidget):
         self.sheet_per_table_cb.setVisible(False)
         root.addWidget(self.sheet_per_table_cb)
 
+        self.xlsx_engine_row = QWidget()
+        engine_layout = QHBoxLayout(self.xlsx_engine_row)
+        engine_layout.setContentsMargins(0, 0, 0, 0)
+        engine_layout.setSpacing(10)
+
+        engine_label = QLabel("Движок Excel:")
+        engine_label.setObjectName("modeLabel")
+        engine_layout.addWidget(engine_label)
+
+        self.xlsx_engine_combo = QComboBox()
+        self.xlsx_engine_combo.addItem(
+            "Встроенный (DOCX → XLSX, openpyxl)", "builtin"
+        )
+        self.xlsx_engine_combo.addItem(
+            "Встроенный через HTML (DOCX → HTML → openpyxl)", "builtin_html"
+        )
+        self.xlsx_engine_combo.addItem(
+            "Microsoft Office (Word → HTML → Excel)", "office_html"
+        )
+        self.xlsx_engine_combo.addItem(
+            "Авто (Office если есть, иначе встроенный)", "auto"
+        )
+        self.xlsx_engine_combo.setMinimumWidth(340)
+        self.xlsx_engine_combo.currentIndexChanged.connect(
+            self._on_xlsx_engine_changed
+        )
+        engine_layout.addWidget(self.xlsx_engine_combo)
+        engine_layout.addStretch()
+
+        self.xlsx_engine_row.setVisible(False)
+        root.addWidget(self.xlsx_engine_row)
+
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         root.addWidget(self.progress)
@@ -371,7 +406,13 @@ class MainWindow(QWidget):
 
     def _on_mode_changed(self) -> None:
         is_xlsx = self.mode_combo.currentData() == "xlsx"
-        self.sheet_per_table_cb.setVisible(is_xlsx)
+        self.xlsx_engine_row.setVisible(is_xlsx)
+        self._on_xlsx_engine_changed()
+
+    def _on_xlsx_engine_changed(self) -> None:
+        is_xlsx = self.mode_combo.currentData() == "xlsx"
+        is_direct_builtin = self.xlsx_engine_combo.currentData() == "builtin"
+        self.sheet_per_table_cb.setVisible(is_xlsx and is_direct_builtin)
 
     # -- Конвертация ---------------------------------------------------------
 
@@ -396,6 +437,7 @@ class MainWindow(QWidget):
 
         output_format = self.mode_combo.currentData() or "auto"
         sheet_per_table = self.sheet_per_table_cb.isChecked()
+        xlsx_engine = self.xlsx_engine_combo.currentData() or "builtin"
 
         self.output.clear()
         self.progress.setVisible(True)
@@ -407,6 +449,7 @@ class MainWindow(QWidget):
             files,
             output_format=output_format,
             sheet_per_table=sheet_per_table,
+            xlsx_engine=xlsx_engine,
         )
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)

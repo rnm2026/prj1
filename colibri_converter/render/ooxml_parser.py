@@ -157,28 +157,49 @@ def _section_column_count(sec) -> int:
         return 1
 
 
+def _rfonts_name(rpr) -> str | None:
+    if rpr is None:
+        return None
+    fonts = rpr.find(qn("w:rFonts"))
+    if fonts is None:
+        return None
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        val = fonts.get(qn(attr))
+        if val and val.strip():
+            return val.strip()
+    return None
+
+
+def _rpr_size_pt(rpr) -> float | None:
+    if rpr is None:
+        return None
+    for tag in ("w:sz", "w:szCs"):
+        el = rpr.find(qn(tag))
+        if el is not None:
+            val = el.get(qn("w:val"))
+            if val:
+                try:
+                    return int(val) / 2.0  # demi-points -> pt
+                except ValueError:
+                    continue
+    return None
+
+
 def _doc_defaults(document) -> tuple[str, float]:
     try:
         el = document.styles.element.find(qn("w:docDefaults"))
         if el is None:
-            return "Liberation Sans", 11.0
+            return "Calibri", 11.0
         rpr_default = el.find(qn("w:rPrDefault"))
         name, size = None, None
         if rpr_default is not None:
             rpr = rpr_default.find(qn("w:rPr"))
-            if rpr is not None:
-                fonts = rpr.find(qn("w:rFonts"))
-                if fonts is not None:
-                    name = fonts.get(qn("w:ascii")) or fonts.get(qn("w:hAnsi"))
-                sz = rpr.find(qn("w:sz"))
-                if sz is not None:
-                    val = sz.get(qn("w:val"))
-                    if val:
-                        size = int(val) / 2.0  # w:sz est en demi-points
-        return name or "Liberation Sans", size or 11.0
+            name = _rfonts_name(rpr)
+            size = _rpr_size_pt(rpr)
+        return name or "Calibri", size or 11.0
     except Exception as exc:
         log.debug("docDefaults illisible : %s", exc)
-        return "Liberation Sans", 11.0
+        return "Calibri", 11.0
 
 
 def _parse_header_footer(hf, ctx: _Ctx) -> HeaderFooter | None:
@@ -259,6 +280,24 @@ def _heading_level(style) -> int | None:
     return None
 
 
+def _parse_tab_stops_pt(para: DocxParagraph) -> list[float]:
+    stops: list[float] = []
+    ppr = para._p.find(qn("w:pPr"))
+    if ppr is None:
+        return stops
+    tabs = ppr.find(qn("w:tabs"))
+    if tabs is None:
+        return stops
+    for tab in tabs.findall(qn("w:tab")):
+        tval = (tab.get(qn("w:val")) or "").lower()
+        if tval == "clear":
+            continue
+        pos = _twips_to_pt(tab.get(qn("w:pos")))
+        if pos is not None and pos > 0:
+            stops.append(pos)
+    return sorted(set(stops))
+
+
 def _parse_paragraph(para: DocxParagraph, ctx: _Ctx) -> Paragraph:
     items = _parse_inline(para, ctx)
     pf = para.paragraph_format
@@ -276,6 +315,7 @@ def _parse_paragraph(para: DocxParagraph, ctx: _Ctx) -> Paragraph:
         outline_level=_heading_level(style),
         page_break_before=bool(pf.page_break_before),
         keep_with_next=bool(pf.keep_with_next),
+        tab_stops_pt=_parse_tab_stops_pt(para),
     )
 
 
@@ -321,29 +361,52 @@ def _font_underline(run: DocxRun, para_style) -> bool:
     return False
 
 
+def _style_rpr(style):
+    el = getattr(style, "element", None)
+    return el.find(qn("w:rPr")) if el is not None else None
+
+
 def _font_name(run: DocxRun, para_style, default: str) -> str:
     if run.font.name:
         return run.font.name
+    raw = _rfonts_name(run._r.find(qn("w:rPr")))
+    if raw:
+        return raw
     if run.style is not None:
         for s in _walk_style_chain(run.style):
             if s.font.name:
                 return s.font.name
+            raw = _rfonts_name(_style_rpr(s))
+            if raw:
+                return raw
     for s in _walk_style_chain(para_style):
         if s.font.name:
             return s.font.name
+        raw = _rfonts_name(_style_rpr(s))
+        if raw:
+            return raw
     return default
 
 
 def _font_size_pt(run: DocxRun, para_style, default: float) -> float:
     if run.font.size is not None:
         return run.font.size.pt
+    raw = _rpr_size_pt(run._r.find(qn("w:rPr")))
+    if raw is not None:
+        return raw
     if run.style is not None:
         for s in _walk_style_chain(run.style):
             if s.font.size is not None:
                 return s.font.size.pt
+            raw = _rpr_size_pt(_style_rpr(s))
+            if raw is not None:
+                return raw
     for s in _walk_style_chain(para_style):
         if s.font.size is not None:
             return s.font.size.pt
+        raw = _rpr_size_pt(_style_rpr(s))
+        if raw is not None:
+            return raw
     return default
 
 
@@ -394,6 +457,7 @@ def _run_template(run: DocxRun, para_style, ctx: _Ctx) -> Run:
         superscript=_font_bool(run, para_style, "superscript"),
         subscript=_font_bool(run, para_style, "subscript"),
         font_name=resolved_family,
+        original_font_name=raw_name,
         font_size_pt=_font_size_pt(run, para_style, ctx.doc_default_size),
         color_hex=_font_color(run, para_style),
         highlight_hex=_run_highlight(run),
@@ -585,16 +649,28 @@ def _twips_to_pt(raw: str | None) -> float | None:
         return None
 
 
-def _parse_tc_width_pt(tcpr) -> float | None:
+def _parse_width_el_pt(el, ref_width_pt: float = 480.0) -> float | None:
+    if el is None:
+        return None
+    raw = el.get(qn("w:w"))
+    if not raw:
+        return None
+    wtype = (el.get(qn("w:type")) or "dxa").lower()
+    if wtype == "dxa":
+        return _twips_to_pt(raw)
+    if wtype == "pct":
+        try:
+            # OOXML : cinquantièmes de pourcent (5000 = 100%)
+            return ref_width_pt * (int(raw) / 5000.0)
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_tc_width_pt(tcpr, ref_width_pt: float = 480.0) -> float | None:
     if tcpr is None:
         return None
-    tcw = tcpr.find(qn("w:tcW"))
-    if tcw is None:
-        return None
-    wtype = (tcw.get(qn("w:type")) or "dxa").lower()
-    if wtype == "dxa":
-        return _twips_to_pt(tcw.get(qn("w:w")))
-    return None
+    return _parse_width_el_pt(tcpr.find(qn("w:tcW")), ref_width_pt=ref_width_pt)
 
 
 def _parse_margins(mar_el) -> tuple[float | None, float | None, float | None, float | None]:
@@ -675,9 +751,15 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
         None,
     )
     tbl_shd = style_shd
+    tbl_width_pt: float | None = None
+    tbl_indent_pt: float = 0.0
 
     tblpr = tbl.find(qn("w:tblPr"))
     if tblpr is not None:
+        tbl_width_pt = _parse_width_el_pt(tblpr.find(qn("w:tblW")), ref_width_pt=480.0)
+        tbl_ind_val = _parse_width_el_pt(tblpr.find(qn("w:tblInd")), ref_width_pt=480.0)
+        if tbl_ind_val is not None and tbl_ind_val > 0:
+            tbl_indent_pt = tbl_ind_val
         b_el = tblpr.find(qn("w:tblBorders"))
         if b_el is not None:
             db, dih, div = _parse_borders_el(b_el)
@@ -697,19 +779,39 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
                 if cleaned:
                     tbl_shd = cleaned
 
+    ref_w = tbl_width_pt if (tbl_width_pt and tbl_width_pt > 0) else 480.0
+
     rows_out: list[TableRow] = []
     for tr in tbl.findall(qn("w:tr")):
         row_height_pt: float | None = None
+        height_rule: str | None = None
         is_header = False
+        grid_before = 0
+        grid_after = 0
         trpr = tr.find(qn("w:trPr"))
         if trpr is not None:
             th_el = trpr.find(qn("w:trHeight"))
             if th_el is not None:
                 row_height_pt = _twips_to_pt(th_el.get(qn("w:val")))
+                hr = th_el.get(qn("w:hRule"))
+                if hr:
+                    height_rule = hr.strip()
             hdr_el = trpr.find(qn("w:tblHeader"))
             if hdr_el is not None:
                 val = (hdr_el.get(qn("w:val")) or "true").lower()
                 is_header = val not in ("0", "false", "off")
+            gb_el = trpr.find(qn("w:gridBefore"))
+            if gb_el is not None:
+                try:
+                    grid_before = max(0, int(gb_el.get(qn("w:val")) or 0))
+                except ValueError:
+                    grid_before = 0
+            ga_el = trpr.find(qn("w:gridAfter"))
+            if ga_el is not None:
+                try:
+                    grid_after = max(0, int(ga_el.get(qn("w:val")) or 0))
+                except ValueError:
+                    grid_after = 0
 
         cells_out: list[TableCell] = []
         for tc in tr.findall(qn("w:tc")):
@@ -746,7 +848,7 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
                 cb_el = tcpr.find(qn("w:tcBorders"))
                 if cb_el is not None:
                     cell_borders, _, _ = _parse_borders_el(cb_el)
-                cell_width_pt = _parse_tc_width_pt(tcpr)
+                cell_width_pt = _parse_tc_width_pt(tcpr, ref_width_pt=ref_w)
                 cmar_el = tcpr.find(qn("w:tcMar"))
                 if cmar_el is not None:
                     ct, cb, cl, cr = _parse_margins(cmar_el)
@@ -776,17 +878,28 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
                 padding_left_pt=pad_left,
                 padding_right_pt=pad_right,
             ))
-        rows_out.append(TableRow(cells=cells_out, height_pt=row_height_pt, is_header=is_header))
+        rows_out.append(TableRow(
+            cells=cells_out,
+            height_pt=row_height_pt,
+            is_header=is_header,
+            height_rule=height_rule,
+            grid_before=grid_before,
+            grid_after=grid_after,
+        ))
 
     if not col_widths_pt and rows_out:
-        first_row = rows_out[0]
-        for cell in first_row.cells:
+        # Выбираем строку с наибольшим числом отдельных ячеек для оценки ширин
+        best_row = max(rows_out, key=lambda r: len(r.cells))
+        for cell in best_row.cells:
             w_each = (
                 (cell.width_pt / cell.col_span)
                 if (cell.width_pt and cell.width_pt > 0)
                 else 72.0
             )
             col_widths_pt.extend([w_each] * cell.col_span)
+
+    if not tbl_width_pt and col_widths_pt:
+        tbl_width_pt = sum(col_widths_pt)
 
     return Table(
         rows=rows_out,
@@ -795,6 +908,8 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
         inside_h=tbl_ih,
         inside_v=tbl_iv,
         default_shading_hex=tbl_shd,
+        width_pt=tbl_width_pt,
+        indent_left_pt=tbl_indent_pt,
     )
 
 

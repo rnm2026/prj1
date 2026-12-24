@@ -924,6 +924,90 @@ def pdf_to_docx(
 # DOCX -> XLSX  /  PDF -> XLSX
 # --------------------------------------------------------------------------
 
+XLSX_ENGINES = ("builtin", "builtin_html", "office_html", "auto")
+
+
+def _resolve_xlsx_engine(xlsx_engine: str | None, via_html: bool) -> str:
+    eng = (xlsx_engine or "").strip().lower()
+    if not eng:
+        return "auto" if via_html else "builtin"
+    if eng == "builtin" and via_html:
+        return "auto"
+    if eng not in XLSX_ENGINES:
+        allowed = ", ".join(XLSX_ENGINES)
+        raise ConversionError(
+            f"Неизвестный движок Excel: {xlsx_engine!r}. Допустимые: {allowed}."
+        )
+    return eng
+
+
+def _convert_docx_via_html(
+    work_src: Path,
+    produced: Path,
+    tmp_path: Path,
+    timeout: int,
+    *,
+    mode: str = "auto",
+) -> tuple[str, list[str]]:
+    """Выполняет цепочку DOCX -> HTML -> Excel (.xlsx) в выбранном режиме."""
+    from .render import html_writer, office_html
+
+    warnings: list[str] = []
+
+    if mode == "builtin_html":
+        warnings += render_worker.render_docx_to_xlsx_via_html_isolated(
+            work_src, produced, timeout=timeout
+        )
+        return "colibri-html → openpyxl", warnings
+
+    if mode == "office_html":
+        if os.name != "nt":
+            raise ConversionError(
+                "Движок Microsoft Office доступен только на Windows. "
+                "Выберите «Встроенный» или «Авто»."
+            )
+        inter_html = tmp_path / "intermediate.html"
+        if not office_html.word_docx_to_html(work_src, inter_html, timeout=timeout):
+            raise ConversionError(
+                "Не удалось запустить Microsoft Word для сохранения DOCX → HTML. "
+                "Убедитесь, что MS Word установлен, или выберите «Встроенный» / «Авто»."
+            )
+        if not office_html.excel_html_to_xlsx(inter_html, produced, timeout=timeout):
+            raise ConversionError(
+                "Не удалось запустить Microsoft Excel для сохранения HTML → XLSX. "
+                "Убедитесь, что MS Excel установлен, или выберите «Встроенный» / «Авто»."
+            )
+        return "Word HTML → Excel COM", warnings
+
+    # mode == "auto": пробуем Office на Windows, иначе встроенный HTML -> openpyxl
+    if os.name == "nt":
+        inter_html = tmp_path / "intermediate.html"
+        used_word = office_html.word_docx_to_html(work_src, inter_html, timeout=timeout)
+        if not used_word:
+            warnings += render_worker.render_docx_to_html_isolated(
+                work_src, inter_html, timeout=timeout
+            )
+        used_excel = office_html.excel_html_to_xlsx(inter_html, produced, timeout=timeout)
+        if used_excel:
+            src_name = "Word HTML" if used_word else "colibri-html"
+            return f"{src_name} → Excel COM", warnings
+        html_writer.html_to_xlsx(inter_html, produced)
+        warnings.append(
+            "Microsoft Excel не найден или недоступен через COM — "
+            "применён встроенный парсер HTML → XLSX (openpyxl)."
+        )
+        src_name = "Word HTML" if used_word else "colibri-html"
+        return f"{src_name} → openpyxl", warnings
+
+    warnings += render_worker.render_docx_to_xlsx_via_html_isolated(
+        work_src, produced, timeout=timeout
+    )
+    warnings.append(
+        "Режим HTML выполнен встроенным движком (DOCX → HTML → openpyxl), "
+        "так как Microsoft Office COM доступен только в Windows."
+    )
+    return "colibri-html → openpyxl", warnings
+
 
 def docx_to_xlsx(
     source: Path,
@@ -931,15 +1015,18 @@ def docx_to_xlsx(
     *,
     sanitize: bool = True,
     sheet_per_table: bool = False,
+    via_html: bool = False,
+    xlsx_engine: str | None = None,
     timeout: int = 120,
 ) -> ConversionResult:
-    """Экспортирует .docx напрямую в .xlsx (через DocModel + openpyxl)."""
+    """Экспортирует .docx в .xlsx выбранным движком (встроенный или MS Office)."""
     source = _check_input(source)
     if source.suffix.lower() != ".docx":
         raise ConversionError(
             f"Формат {source.suffix or '(без расширения)'} не поддерживается для "
             "экспорта в Excel. Ожидается .docx или .pdf."
         )
+    chosen = _resolve_xlsx_engine(xlsx_engine, via_html)
     output = Path(output) if output else safe_output_path(source, ".xlsx")
     warnings: list[str] = []
     started = time.monotonic()
@@ -954,12 +1041,19 @@ def docx_to_xlsx(
 
         produced = tmp_path / "output.xlsx"
         try:
-            warnings += render_worker.render_docx_to_xlsx_isolated(
-                work_src,
-                produced,
-                sheet_per_table=sheet_per_table,
-                timeout=timeout,
-            )
+            if chosen == "builtin":
+                backend = "colibri-render (openpyxl)"
+                warnings += render_worker.render_docx_to_xlsx_isolated(
+                    work_src,
+                    produced,
+                    sheet_per_table=sheet_per_table,
+                    timeout=timeout,
+                )
+            else:
+                backend, w_list = _convert_docx_via_html(
+                    work_src, produced, tmp_path, timeout, mode=chosen
+                )
+                warnings += w_list
         except TimeoutError as exc:
             raise ConversionError(str(exc)) from None
         except RuntimeError as exc:
@@ -973,7 +1067,7 @@ def docx_to_xlsx(
     return ConversionResult(
         source=source,
         output=output,
-        backend="colibri-render (openpyxl)",
+        backend=backend,
         duration_s=time.monotonic() - started,
         warnings=warnings,
     )
@@ -987,15 +1081,18 @@ def pdf_to_xlsx(
     ocr_lang: str = "rus+eng",
     pages: tuple[int, int] | None = None,
     sheet_per_table: bool = False,
+    via_html: bool = False,
+    xlsx_engine: str | None = None,
     sanitize: bool = True,
     timeout: int = 600,
 ) -> ConversionResult:
-    """Конвертирует PDF в Excel (.xlsx) через внутренний DOCX -> DocModel -> openpyxl."""
+    """Конвертирует PDF в Excel (.xlsx) через промежуточный DOCX выбранным движком."""
     source = _check_input(source)
     if source.suffix.lower() != ".pdf":
         raise ConversionError(
             f"Формат {source.suffix or '(без расширения)'} не поддерживается для PDF → XLSX."
         )
+    chosen = _resolve_xlsx_engine(xlsx_engine, via_html)
     output = Path(output) if output else safe_output_path(source, ".xlsx")
     started = time.monotonic()
     warnings: list[str] = []
@@ -1016,6 +1113,7 @@ def pdf_to_xlsx(
             output,
             sanitize=sanitize,
             sheet_per_table=sheet_per_table,
+            xlsx_engine=chosen,
             timeout=min(timeout, 180),
         )
         warnings += step2.warnings
@@ -1023,7 +1121,7 @@ def pdf_to_xlsx(
     return ConversionResult(
         source=source,
         output=output,
-        backend=f"{step1.backend} → openpyxl",
+        backend=f"{step1.backend} → {step2.backend}",
         duration_s=time.monotonic() - started,
         warnings=warnings,
         ocr_applied=step1.ocr_applied,
@@ -1055,6 +1153,8 @@ def convert(
         if target_fmt == "xlsx":
             return pdf_to_xlsx(source, output, **kwargs)
         kwargs.pop("sheet_per_table", None)
+        kwargs.pop("via_html", None)
+        kwargs.pop("xlsx_engine", None)
         kwargs.pop("sanitize", None)
         return pdf_to_docx(source, output, **kwargs)
     if ext == ".docx":
@@ -1065,6 +1165,8 @@ def convert(
             kwargs.pop("pages", None)
             return docx_to_xlsx(source, output, **kwargs)
         kwargs.pop("sheet_per_table", None)
+        kwargs.pop("via_html", None)
+        kwargs.pop("xlsx_engine", None)
         kwargs.pop("ocr", None)
         kwargs.pop("ocr_lang", None)
         kwargs.pop("pages", None)

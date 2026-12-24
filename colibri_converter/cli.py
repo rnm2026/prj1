@@ -40,6 +40,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="При экспорте в Excel создавать отдельный лист для каждой таблицы",
     )
     p.add_argument(
+        "--xlsx-engine",
+        choices=("builtin", "builtin_html", "office_html", "auto"),
+        default=None,
+        help=(
+            "Движок экспорта в Excel: builtin (напрямую openpyxl), "
+            "builtin_html (HTML → openpyxl), office_html (MS Word → HTML → Excel), "
+            "auto (Office при наличии, иначе встроенный)"
+        ),
+    )
+    p.add_argument(
+        "--via-html",
+        action="store_true",
+        help="Синоним --xlsx-engine auto (DOCX → HTML → Excel)",
+    )
+    p.add_argument(
         "--pdfa",
         action="store_true",
         help="Режим архивирования best-effort (встроенные шрифты, без проверки ISO 19005)",
@@ -130,6 +145,10 @@ def _one(src: Path, args) -> tuple[Path, bool, str]:
         if args.output_format == "xlsx":
             kwargs["output_format"] = "xlsx"
             kwargs["sheet_per_table"] = args.sheet_per_table
+            if args.xlsx_engine is not None:
+                kwargs["xlsx_engine"] = args.xlsx_engine
+            elif args.via_html:
+                kwargs["xlsx_engine"] = "auto"
         if src.suffix.lower() == ".pdf":
             kwargs.update(ocr=args.ocr, ocr_lang=args.ocr_lang)
         else:

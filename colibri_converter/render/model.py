@@ -33,6 +33,7 @@ class Run:
     superscript: bool = False
     subscript: bool = False
     font_name: str = "Liberation Sans"
+    original_font_name: str | None = None  # nom OOXML brut (Excel/HTML)
     font_size_pt: float = 11.0
     color_hex: str | None = None  # "RRGGBB" ; None = couleur par défaut (encre du thème)
     highlight_hex: str | None = None  # surlignage w:highlight / fond de run ("RRGGBB")
@@ -80,6 +81,7 @@ class Paragraph:
     outline_level: int | None = None  # niveau de titre (0 = Titre 1), pour les signets PDF
     page_break_before: bool = False
     keep_with_next: bool = False
+    tab_stops_pt: list[float] = field(default_factory=list)
 
 
 @dataclass
@@ -117,6 +119,9 @@ class TableRow:
     cells: list[TableCell] = field(default_factory=list)
     height_pt: float | None = None
     is_header: bool = False
+    height_rule: str | None = None  # "exact" | "atLeast" | "auto"
+    grid_before: int = 0
+    grid_after: int = 0
 
 
 @dataclass
@@ -127,6 +132,8 @@ class Table:
     inside_h: BorderSide | None = None
     inside_v: BorderSide | None = None
     default_shading_hex: str | None = None
+    width_pt: float | None = None
+    indent_left_pt: float = 0.0
 
 
 Block = Paragraph | Table

@@ -831,3 +831,162 @@ def test_xlsx_imports_and_russian_cli():
     assert args.output_format == "xlsx"
     assert args.sheet_per_table is True
     assert args.ocr_lang == "rus+eng"
+
+
+def test_docx_to_xlsx_preserves_original_font_and_splits_borderless(tmp_path):
+    docx_mod = pytest.importorskip("docx")
+    openpyxl = pytest.importorskip("openpyxl")
+
+    d = docx_mod.Document()
+    p = d.add_paragraph()
+    r1 = p.add_run("Счёт №15")
+    r1.font.name = "Times New Roman"
+    r1.bold = True
+    p.add_run("\t")
+    r2 = p.add_run("24.12.2026")
+    r2.font.name = "Arial"
+    p.add_run("\t")
+    r3 = p.add_run("15 000,00")
+    r3.font.name = "Arial"
+
+    p2 = d.add_paragraph("Покупатель    ООО Ромашка    ИНН 7701234567")
+    for r in p2.runs:
+        r.font.name = "Times New Roman"
+
+    src = tmp_path / "borderless.docx"
+    d.save(src)
+
+    res = engine.docx_to_xlsx(src)
+    wb = openpyxl.load_workbook(res.output)
+    ws = wb.active
+
+    # Данные из строк без границ НЕ должны слипаться в колонке A
+    assert ws["A1"].value == "Счёт №15"
+    assert ws["B1"].value == "24.12.2026"
+    assert ws["C1"].value == pytest.approx(15000.0)
+    assert ws["A2"].value == "Покупатель"
+    assert ws["B2"].value == "ООО Ромашка"
+
+    # Исходное имя шрифта сохранено (не подменено на Liberation Serif/Sans)
+    assert ws["A1"].font.name == "Times New Roman"
+    assert ws["B1"].font.name == "Arial"
+    assert ws["A1"].font.bold is True
+
+
+def test_html_writer_roundtrip_to_xlsx(tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    from colibri_converter.render import html_writer
+    from colibri_converter.render.model import (
+        BorderSide,
+        CellBorders,
+        DocModel,
+        Paragraph,
+        Run,
+        Section,
+        Table,
+        TableCell,
+        TableRow,
+    )
+
+    tbl = Table(
+        col_widths_pt=[120.0, 200.0],
+        borders=CellBorders(
+            top=BorderSide("single", "222222", 1.0),
+            bottom=BorderSide("single", "222222", 1.0),
+            left=BorderSide("single", "222222", 1.0),
+            right=BorderSide("single", "222222", 1.0),
+        ),
+        rows=[
+            TableRow(
+                height_pt=24.0,
+                cells=[
+                    TableCell(
+                        shading_hex="1F4E78",
+                        blocks=[
+                            Paragraph(
+                                items=[
+                                    Run(
+                                        text="Заголовок",
+                                        bold=True,
+                                        original_font_name="Times New Roman",
+                                        font_size_pt=12.0,
+                                        color_hex="FFFFFF",
+                                    )
+                                ]
+                            )
+                        ],
+                    ),
+                    TableCell(
+                        blocks=[
+                            Paragraph(
+                                items=[
+                                    Run(
+                                        text="1 234,50",
+                                        original_font_name="Arial",
+                                        font_size_pt=10.5,
+                                    )
+                                ]
+                            )
+                        ],
+                    ),
+                ],
+            )
+        ],
+    )
+    model = DocModel(
+        title="HTML Тест",
+        sections=[
+            Section(
+                page_width_pt=595,
+                page_height_pt=842,
+                margin_top_pt=36,
+                margin_bottom_pt=36,
+                margin_left_pt=36,
+                margin_right_pt=36,
+                header_distance_pt=18,
+                footer_distance_pt=18,
+                header=None,
+                footer=None,
+                blocks=[tbl],
+            )
+        ],
+    )
+    html_file = tmp_path / "doc.html"
+    xlsx_file = tmp_path / "doc.xlsx"
+    html_writer.render(model, html_file)
+    assert html_file.is_file()
+    html_writer.html_to_xlsx(html_file, xlsx_file, sheet_title="HTML Тест")
+    assert xlsx_file.is_file()
+
+    wb = openpyxl.load_workbook(xlsx_file)
+    ws = wb.active
+    assert ws["A1"].value == "Заголовок"
+    assert ws["A1"].font.name == "Times New Roman"
+    assert ws["A1"].font.bold is True
+    assert ws["A1"].fill.start_color.rgb.endswith("1F4E78")
+    assert ws["B1"].value == pytest.approx(1234.5)
+    assert ws["B1"].font.name == "Arial"
+    assert ws.column_dimensions["B"].width > ws.column_dimensions["A"].width
+
+
+def test_cli_via_html_flag():
+    import colibri_converter.cli as cli_mod
+
+    parser = cli_mod.build_parser()
+    args = parser.parse_args(["--to", "xlsx", "--via-html", "demo.docx"])
+    assert args.output_format == "xlsx"
+    assert args.via_html is True
+
+
+def test_cli_xlsx_engine_choices():
+    import colibri_converter.cli as cli_mod
+
+    parser = cli_mod.build_parser()
+    for eng in ("builtin", "builtin_html", "office_html", "auto"):
+        args = parser.parse_args(["--to", "xlsx", "--xlsx-engine", eng, "demo.docx"])
+        assert args.xlsx_engine == eng
+    assert engine._resolve_xlsx_engine(None, False) == "builtin"
+    assert engine._resolve_xlsx_engine(None, True) == "auto"
+    assert engine._resolve_xlsx_engine("office_html", False) == "office_html"
+    with pytest.raises(ConversionError):
+        engine._resolve_xlsx_engine("unknown_engine", False)

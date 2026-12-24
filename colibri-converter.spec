@@ -84,6 +84,7 @@ a = Analysis(
         "colibri_converter.branding", "colibri_converter.paths",
         "colibri_converter.render", "colibri_converter.render.ooxml_parser",
         "colibri_converter.render.pdf_writer", "colibri_converter.render.xlsx_writer",
+        "colibri_converter.render.html_writer", "colibri_converter.render.office_html",
         "colibri_converter.render.worker",
         "colibri_converter.render.font_resolver", "colibri_converter.render.image_extractor",
         "colibri_converter.render.isolation", "colibri_converter.render.model",

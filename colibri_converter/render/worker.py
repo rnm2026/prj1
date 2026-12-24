@@ -95,3 +95,66 @@ def render_docx_to_xlsx_isolated(
             raise RuntimeError(f"Сбой экспорта в Excel (код {exc.detail}).") from None
         raise RuntimeError("Экспорт в Excel не создал корректный файл.") from None
     return _read_warnings(warnings_path)
+
+
+def _worker_html(src: str, dst: str, warnings_path: str) -> None:
+    apply_worker_limits()
+    from . import html_writer
+
+    model = ooxml_parser.parse(Path(src))
+    html_writer.render(model, Path(dst))
+    Path(warnings_path).write_text(json.dumps(model.warnings), encoding="utf-8")
+
+
+def _worker_via_html(src: str, dst: str, warnings_path: str) -> None:
+    apply_worker_limits()
+    from . import html_writer
+
+    model = ooxml_parser.parse(Path(src))
+    html_path = Path(dst).with_suffix(".html")
+    try:
+        html_writer.render(model, html_path)
+        html_writer.html_to_xlsx(html_path, Path(dst), sheet_title=model.title or "Документ")
+    finally:
+        html_path.unlink(missing_ok=True)
+    Path(warnings_path).write_text(json.dumps(model.warnings), encoding="utf-8")
+
+
+def render_docx_to_html_isolated(src: Path, dst: Path, *, timeout: int = 120) -> list[str]:
+    """Экспортирует .docx в Office-совместимый HTML в изолированном процессе."""
+    warnings_path = dst.with_suffix(dst.suffix + ".warnings.json")
+    try:
+        run_isolated(
+            _worker_html,
+            (str(src), str(dst), str(warnings_path)),
+            timeout=timeout,
+            output_path=dst,
+        )
+    except WorkerFailed as exc:
+        if exc.kind == "timeout":
+            raise TimeoutError(f"Экспорт в HTML прерван после {timeout} с.") from None
+        if exc.kind == "crash":
+            raise RuntimeError(f"Сбой экспорта в HTML (код {exc.detail}).") from None
+        raise RuntimeError("Экспорт в HTML не создал корректный файл.") from None
+    return _read_warnings(warnings_path)
+
+
+def render_docx_to_xlsx_via_html_isolated(
+    src: Path, dst: Path, *, timeout: int = 120
+) -> list[str]:
+    """Конвертирует .docx -> HTML -> .xlsx в изолированном процессе (без MS Office)."""
+    warnings_path = dst.with_suffix(dst.suffix + ".warnings.json")
+    try:
+        run_isolated(
+            _worker_via_html,
+            (str(src), str(dst), str(warnings_path)),
+            timeout=timeout,
+            output_path=dst,
+        )
+    except WorkerFailed as exc:
+        if exc.kind == "timeout":
+            raise TimeoutError(f"Конвертация HTML → Excel прервана после {timeout} с.") from None
+        if exc.kind == "crash":
+            raise RuntimeError(f"Сбой конвертации HTML → Excel (код {exc.detail}).") from None
+        raise RuntimeError("Конвертация HTML → Excel не создала корректный файл.") from None
+    return _read_warnings(warnings_path)

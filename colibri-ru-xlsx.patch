@@ -25,7 +25,7 @@ index 0b44255..b770a0a 100644
              )
          return 3
 diff --git a/colibri-converter.spec b/colibri-converter.spec
-index b608a39..b075743 100644
+index b608a39..ee2d807 100644
 --- a/colibri-converter.spec
 +++ b/colibri-converter.spec
 @@ -29,6 +29,7 @@ block_cipher = None
@@ -36,7 +36,7 @@ index b608a39..b075743 100644
  
  # Résolu explicitement en Python plutôt que via un motif glob confié à
  # PyInstaller : ça garantit que chaque police manquante ferait échouer le
-@@ -74,15 +75,16 @@ EXCLUDES = [
+@@ -74,15 +75,17 @@ EXCLUDES = [
  a = Analysis(
      ["app.py"],
      pathex=[],
@@ -52,11 +52,12 @@ index b608a39..b075743 100644
          "colibri_converter.render", "colibri_converter.render.ooxml_parser",
 -        "colibri_converter.render.pdf_writer", "colibri_converter.render.worker",
 +        "colibri_converter.render.pdf_writer", "colibri_converter.render.xlsx_writer",
++        "colibri_converter.render.html_writer", "colibri_converter.render.office_html",
 +        "colibri_converter.render.worker",
          "colibri_converter.render.font_resolver", "colibri_converter.render.image_extractor",
          "colibri_converter.render.isolation", "colibri_converter.render.model",
          "PySide6.QtSvg",         # rendu du logo : non détecté automatiquement
-@@ -90,7 +92,8 @@ a = Analysis(
+@@ -90,7 +93,8 @@ a = Analysis(
          "reportlab.pdfbase.pdfmetrics", "reportlab.pdfbase.ttfonts",
          "reportlab.platypus", "PIL", "PIL.Image",
          "multiprocessing.spawn",  # les workers isolés utilisent le mode spawn
@@ -118,7 +119,7 @@ index 01773fb..d2571c6 100644
  
  # --------------------------------------------------------------------------
 diff --git a/colibri_converter/cli.py b/colibri_converter/cli.py
-index 79e1e16..ce9d57d 100644
+index 79e1e16..f6f2b77 100644
 --- a/colibri_converter/cli.py
 +++ b/colibri_converter/cli.py
 @@ -1,13 +1,13 @@
@@ -137,7 +138,7 @@ index 79e1e16..ce9d57d 100644
  from .engine import SUPPORTED_INPUT, ConversionError, convert, safe_output_path
  from .validate import audit
  
-@@ -15,26 +15,76 @@ from .validate import audit
+@@ -15,26 +15,91 @@ from .validate import audit
  def build_parser() -> argparse.ArgumentParser:
      p = argparse.ArgumentParser(
          prog="colibri-converter",
@@ -181,6 +182,21 @@ index 79e1e16..ce9d57d 100644
 +        "--sheet-per-table",
 +        action="store_true",
 +        help="При экспорте в Excel создавать отдельный лист для каждой таблицы",
++    )
++    p.add_argument(
++        "--xlsx-engine",
++        choices=("builtin", "builtin_html", "office_html", "auto"),
++        default=None,
++        help=(
++            "Движок экспорта в Excel: builtin (напрямую openpyxl), "
++            "builtin_html (HTML → openpyxl), office_html (MS Word → HTML → Excel), "
++            "auto (Office при наличии, иначе встроенный)"
++        ),
++    )
++    p.add_argument(
++        "--via-html",
++        action="store_true",
++        help="Синоним --xlsx-engine auto (DOCX → HTML → Excel)",
 +    )
 +    p.add_argument(
 +        "--pdfa",
@@ -231,7 +247,7 @@ index 79e1e16..ce9d57d 100644
      return p
  
  
-@@ -50,49 +100,54 @@ def _collect(inputs: list[Path]) -> list[Path]:
+@@ -50,49 +115,58 @@ def _collect(inputs: list[Path]) -> list[Path]:
                  if found.is_file() and found.suffix.lower() in exts:
                      files.append(found)
                      if len(files) >= MAX_BATCH:
@@ -273,6 +289,10 @@ index 79e1e16..ce9d57d 100644
 +        if args.output_format == "xlsx":
 +            kwargs["output_format"] = "xlsx"
 +            kwargs["sheet_per_table"] = args.sheet_per_table
++            if args.xlsx_engine is not None:
++                kwargs["xlsx_engine"] = args.xlsx_engine
++            elif args.via_html:
++                kwargs["xlsx_engine"] = "auto"
          if src.suffix.lower() == ".pdf":
              kwargs.update(ocr=args.ocr, ocr_lang=args.ocr_lang)
          else:
@@ -300,7 +320,7 @@ index 79e1e16..ce9d57d 100644
  
  
  def main(argv: list[str] | None = None) -> int:
-@@ -101,18 +156,17 @@ def main(argv: list[str] | None = None) -> int:
+@@ -101,18 +175,17 @@ def main(argv: list[str] | None = None) -> int:
          level=logging.DEBUG if args.verbose else logging.WARNING,
          format="%(levelname)s %(name)s: %(message)s",
      )
@@ -323,7 +343,7 @@ index 79e1e16..ce9d57d 100644
          with ProcessPoolExecutor(max_workers=args.jobs) as pool:
              for _, ok, msg in pool.map(_one, files, [args] * len(files)):
                  print(msg)
-@@ -123,14 +177,12 @@ def main(argv: list[str] | None = None) -> int:
+@@ -123,14 +196,12 @@ def main(argv: list[str] | None = None) -> int:
              print(msg)
              failures += not ok
  
@@ -342,10 +362,10 @@ index 79e1e16..ce9d57d 100644
 +    multiprocessing.spawn.freeze_support()
      sys.exit(main())
 diff --git a/colibri_converter/engine.py b/colibri_converter/engine.py
-index 8e98300..b35b6de 100644
+index 8e98300..10f3e89 100644
 --- a/colibri_converter/engine.py
 +++ b/colibri_converter/engine.py
-@@ -918,17 +918,156 @@ def pdf_to_docx(
+@@ -918,17 +918,258 @@ def pdf_to_docx(
      )
  
  
@@ -355,6 +375,90 @@ index 8e98300..b35b6de 100644
 +# DOCX -> XLSX  /  PDF -> XLSX
 +# --------------------------------------------------------------------------
 +
++XLSX_ENGINES = ("builtin", "builtin_html", "office_html", "auto")
++
++
++def _resolve_xlsx_engine(xlsx_engine: str | None, via_html: bool) -> str:
++    eng = (xlsx_engine or "").strip().lower()
++    if not eng:
++        return "auto" if via_html else "builtin"
++    if eng == "builtin" and via_html:
++        return "auto"
++    if eng not in XLSX_ENGINES:
++        allowed = ", ".join(XLSX_ENGINES)
++        raise ConversionError(
++            f"Неизвестный движок Excel: {xlsx_engine!r}. Допустимые: {allowed}."
++        )
++    return eng
++
++
++def _convert_docx_via_html(
++    work_src: Path,
++    produced: Path,
++    tmp_path: Path,
++    timeout: int,
++    *,
++    mode: str = "auto",
++) -> tuple[str, list[str]]:
++    """Выполняет цепочку DOCX -> HTML -> Excel (.xlsx) в выбранном режиме."""
++    from .render import html_writer, office_html
++
++    warnings: list[str] = []
++
++    if mode == "builtin_html":
++        warnings += render_worker.render_docx_to_xlsx_via_html_isolated(
++            work_src, produced, timeout=timeout
++        )
++        return "colibri-html → openpyxl", warnings
++
++    if mode == "office_html":
++        if os.name != "nt":
++            raise ConversionError(
++                "Движок Microsoft Office доступен только на Windows. "
++                "Выберите «Встроенный» или «Авто»."
++            )
++        inter_html = tmp_path / "intermediate.html"
++        if not office_html.word_docx_to_html(work_src, inter_html, timeout=timeout):
++            raise ConversionError(
++                "Не удалось запустить Microsoft Word для сохранения DOCX → HTML. "
++                "Убедитесь, что MS Word установлен, или выберите «Встроенный» / «Авто»."
++            )
++        if not office_html.excel_html_to_xlsx(inter_html, produced, timeout=timeout):
++            raise ConversionError(
++                "Не удалось запустить Microsoft Excel для сохранения HTML → XLSX. "
++                "Убедитесь, что MS Excel установлен, или выберите «Встроенный» / «Авто»."
++            )
++        return "Word HTML → Excel COM", warnings
++
++    # mode == "auto": пробуем Office на Windows, иначе встроенный HTML -> openpyxl
++    if os.name == "nt":
++        inter_html = tmp_path / "intermediate.html"
++        used_word = office_html.word_docx_to_html(work_src, inter_html, timeout=timeout)
++        if not used_word:
++            warnings += render_worker.render_docx_to_html_isolated(
++                work_src, inter_html, timeout=timeout
++            )
++        used_excel = office_html.excel_html_to_xlsx(inter_html, produced, timeout=timeout)
++        if used_excel:
++            src_name = "Word HTML" if used_word else "colibri-html"
++            return f"{src_name} → Excel COM", warnings
++        html_writer.html_to_xlsx(inter_html, produced)
++        warnings.append(
++            "Microsoft Excel не найден или недоступен через COM — "
++            "применён встроенный парсер HTML → XLSX (openpyxl)."
++        )
++        src_name = "Word HTML" if used_word else "colibri-html"
++        return f"{src_name} → openpyxl", warnings
++
++    warnings += render_worker.render_docx_to_xlsx_via_html_isolated(
++        work_src, produced, timeout=timeout
++    )
++    warnings.append(
++        "Режим HTML выполнен встроенным движком (DOCX → HTML → openpyxl), "
++        "так как Microsoft Office COM доступен только в Windows."
++    )
++    return "colibri-html → openpyxl", warnings
++
 +
 +def docx_to_xlsx(
 +    source: Path,
@@ -362,15 +466,18 @@ index 8e98300..b35b6de 100644
 +    *,
 +    sanitize: bool = True,
 +    sheet_per_table: bool = False,
++    via_html: bool = False,
++    xlsx_engine: str | None = None,
 +    timeout: int = 120,
 +) -> ConversionResult:
-+    """Экспортирует .docx напрямую в .xlsx (через DocModel + openpyxl)."""
++    """Экспортирует .docx в .xlsx выбранным движком (встроенный или MS Office)."""
 +    source = _check_input(source)
 +    if source.suffix.lower() != ".docx":
 +        raise ConversionError(
 +            f"Формат {source.suffix or '(без расширения)'} не поддерживается для "
 +            "экспорта в Excel. Ожидается .docx или .pdf."
 +        )
++    chosen = _resolve_xlsx_engine(xlsx_engine, via_html)
 +    output = Path(output) if output else safe_output_path(source, ".xlsx")
 +    warnings: list[str] = []
 +    started = time.monotonic()
@@ -385,12 +492,19 @@ index 8e98300..b35b6de 100644
 +
 +        produced = tmp_path / "output.xlsx"
 +        try:
-+            warnings += render_worker.render_docx_to_xlsx_isolated(
-+                work_src,
-+                produced,
-+                sheet_per_table=sheet_per_table,
-+                timeout=timeout,
-+            )
++            if chosen == "builtin":
++                backend = "colibri-render (openpyxl)"
++                warnings += render_worker.render_docx_to_xlsx_isolated(
++                    work_src,
++                    produced,
++                    sheet_per_table=sheet_per_table,
++                    timeout=timeout,
++                )
++            else:
++                backend, w_list = _convert_docx_via_html(
++                    work_src, produced, tmp_path, timeout, mode=chosen
++                )
++                warnings += w_list
 +        except TimeoutError as exc:
 +            raise ConversionError(str(exc)) from None
 +        except RuntimeError as exc:
@@ -404,7 +518,7 @@ index 8e98300..b35b6de 100644
 +    return ConversionResult(
 +        source=source,
 +        output=output,
-+        backend="colibri-render (openpyxl)",
++        backend=backend,
 +        duration_s=time.monotonic() - started,
 +        warnings=warnings,
 +    )
@@ -418,15 +532,18 @@ index 8e98300..b35b6de 100644
 +    ocr_lang: str = "rus+eng",
 +    pages: tuple[int, int] | None = None,
 +    sheet_per_table: bool = False,
++    via_html: bool = False,
++    xlsx_engine: str | None = None,
 +    sanitize: bool = True,
 +    timeout: int = 600,
 +) -> ConversionResult:
-+    """Конвертирует PDF в Excel (.xlsx) через внутренний DOCX -> DocModel -> openpyxl."""
++    """Конвертирует PDF в Excel (.xlsx) через промежуточный DOCX выбранным движком."""
 +    source = _check_input(source)
 +    if source.suffix.lower() != ".pdf":
 +        raise ConversionError(
 +            f"Формат {source.suffix or '(без расширения)'} не поддерживается для PDF → XLSX."
 +        )
++    chosen = _resolve_xlsx_engine(xlsx_engine, via_html)
 +    output = Path(output) if output else safe_output_path(source, ".xlsx")
 +    started = time.monotonic()
 +    warnings: list[str] = []
@@ -447,6 +564,7 @@ index 8e98300..b35b6de 100644
 +            output,
 +            sanitize=sanitize,
 +            sheet_per_table=sheet_per_table,
++            xlsx_engine=chosen,
 +            timeout=min(timeout, 180),
 +        )
 +        warnings += step2.warnings
@@ -454,7 +572,7 @@ index 8e98300..b35b6de 100644
 +    return ConversionResult(
 +        source=source,
 +        output=output,
-+        backend=f"{step1.backend} → openpyxl",
++        backend=f"{step1.backend} → {step2.backend}",
 +        duration_s=time.monotonic() - started,
 +        warnings=warnings,
 +        ocr_applied=step1.ocr_applied,
@@ -488,6 +606,8 @@ index 8e98300..b35b6de 100644
 +        if target_fmt == "xlsx":
 +            return pdf_to_xlsx(source, output, **kwargs)
 +        kwargs.pop("sheet_per_table", None)
++        kwargs.pop("via_html", None)
++        kwargs.pop("xlsx_engine", None)
 +        kwargs.pop("sanitize", None)
          return pdf_to_docx(source, output, **kwargs)
 -    if ext in SUPPORTED_INPUT:
@@ -499,6 +619,8 @@ index 8e98300..b35b6de 100644
 +            kwargs.pop("pages", None)
 +            return docx_to_xlsx(source, output, **kwargs)
 +        kwargs.pop("sheet_per_table", None)
++        kwargs.pop("via_html", None)
++        kwargs.pop("xlsx_engine", None)
 +        kwargs.pop("ocr", None)
 +        kwargs.pop("ocr_lang", None)
 +        kwargs.pop("pages", None)
@@ -506,7 +628,7 @@ index 8e98300..b35b6de 100644
      raise ConversionError(
          f"Format non pris en charge : {ext or '(sans extension)'}. "
 diff --git a/colibri_converter/gui.py b/colibri_converter/gui.py
-index 435325f..a4f72b4 100644
+index 435325f..2ea422a 100644
 --- a/colibri_converter/gui.py
 +++ b/colibri_converter/gui.py
 @@ -1,4 +1,4 @@
@@ -620,7 +742,7 @@ index 435325f..a4f72b4 100644
  QTextEdit {{
      background: {B.SURFACE}; border: 1px solid {B.LINE};
      border-radius: 12px; padding: 10px; color: {B.INK};
-@@ -95,16 +120,24 @@ QTextEdit {{
+@@ -95,16 +120,26 @@ QTextEdit {{
  
  
  class Worker(QObject):
@@ -639,15 +761,17 @@ index 435325f..a4f72b4 100644
 +        *,
 +        output_format: str = "auto",
 +        sheet_per_table: bool = False,
++        xlsx_engine: str = "builtin",
 +    ) -> None:
          super().__init__()
          self._files = files
 +        self._output_format = output_format
 +        self._sheet_per_table = sheet_per_table
++        self._xlsx_engine = xlsx_engine
          self._cancelled = False
  
      def cancel(self) -> None:
-@@ -119,38 +152,41 @@ class Worker(QObject):
+@@ -119,38 +154,42 @@ class Worker(QObject):
                      break
                  self.progress.emit(index, total, src.name)
                  try:
@@ -659,6 +783,7 @@ index 435325f..a4f72b4 100644
 +                    if self._output_format == "xlsx":
 +                        kwargs["output_format"] = "xlsx"
 +                        kwargs["sheet_per_table"] = self._sheet_per_table
++                        kwargs["xlsx_engine"] = self._xlsx_engine
 +                    result = convert(src, **kwargs)
                      body = (
                          f'<div style="margin-bottom:6px">'
@@ -703,7 +828,7 @@ index 435325f..a4f72b4 100644
                      )
                      failed += 1
          finally:
-@@ -158,14 +194,14 @@ class Worker(QObject):
+@@ -158,14 +197,14 @@ class Worker(QObject):
  
  
  class DropZone(QFrame):
@@ -720,7 +845,7 @@ index 435325f..a4f72b4 100644
          self.setObjectName("dropzone")
  
          layout = QVBoxLayout(self)
-@@ -176,13 +212,13 @@ class DropZone(QFrame):
+@@ -176,13 +215,13 @@ class DropZone(QFrame):
          self.mark.setPixmap(svg_pixmap(B.COLIBRI_WATERMARK, 88, ratio))
          self.mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
  
@@ -736,7 +861,7 @@ index 435325f..a4f72b4 100644
          subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
          subtitle.setStyleSheet(
              f"color:{B.INK_SOFT}; font-size:12px; background:transparent;"
-@@ -201,7 +237,7 @@ class DropZone(QFrame):
+@@ -201,7 +240,7 @@ class DropZone(QFrame):
              f"background: {fill}; }}"
          )
          self.title.setText(
@@ -745,7 +870,7 @@ index 435325f..a4f72b4 100644
          )
  
      @staticmethod
-@@ -209,7 +245,7 @@ class DropZone(QFrame):
+@@ -209,7 +248,7 @@ class DropZone(QFrame):
          files = []
          for url in event.mimeData().urls():
              if not url.isLocalFile():
@@ -754,7 +879,7 @@ index 435325f..a4f72b4 100644
              path = Path(url.toLocalFile())
              if path.is_file() and path.suffix.lower() in SUPPORTED_INPUT:
                  files.append(path)
-@@ -225,7 +261,7 @@ class DropZone(QFrame):
+@@ -225,7 +264,7 @@ class DropZone(QFrame):
  
      def dropEvent(self, event) -> None:
          self._set_active(False)
@@ -763,7 +888,7 @@ index 435325f..a4f72b4 100644
          if files:
              event.acceptProposedAction()
              self.dropped.emit(files)
-@@ -237,7 +273,7 @@ class MainWindow(QWidget):
+@@ -237,7 +276,7 @@ class MainWindow(QWidget):
          self.setObjectName("root")
          self.setWindowTitle(B.APP_NAME)
          self.setWindowIcon(app_icon())
@@ -772,7 +897,7 @@ index 435325f..a4f72b4 100644
          self.setStyleSheet(STYLESHEET)
  
          ratio = self.devicePixelRatioF() or 1.0
-@@ -256,29 +292,48 @@ class MainWindow(QWidget):
+@@ -256,29 +295,80 @@ class MainWindow(QWidget):
          root.addWidget(self.dropzone)
  
          actions = QHBoxLayout()
@@ -803,6 +928,38 @@ index 435325f..a4f72b4 100644
 +        self.sheet_per_table_cb.setVisible(False)
 +        root.addWidget(self.sheet_per_table_cb)
 +
++        self.xlsx_engine_row = QWidget()
++        engine_layout = QHBoxLayout(self.xlsx_engine_row)
++        engine_layout.setContentsMargins(0, 0, 0, 0)
++        engine_layout.setSpacing(10)
++
++        engine_label = QLabel("Движок Excel:")
++        engine_label.setObjectName("modeLabel")
++        engine_layout.addWidget(engine_label)
++
++        self.xlsx_engine_combo = QComboBox()
++        self.xlsx_engine_combo.addItem(
++            "Встроенный (DOCX → XLSX, openpyxl)", "builtin"
++        )
++        self.xlsx_engine_combo.addItem(
++            "Встроенный через HTML (DOCX → HTML → openpyxl)", "builtin_html"
++        )
++        self.xlsx_engine_combo.addItem(
++            "Microsoft Office (Word → HTML → Excel)", "office_html"
++        )
++        self.xlsx_engine_combo.addItem(
++            "Авто (Office если есть, иначе встроенный)", "auto"
++        )
++        self.xlsx_engine_combo.setMinimumWidth(340)
++        self.xlsx_engine_combo.currentIndexChanged.connect(
++            self._on_xlsx_engine_changed
++        )
++        engine_layout.addWidget(self.xlsx_engine_combo)
++        engine_layout.addStretch()
++
++        self.xlsx_engine_row.setVisible(False)
++        root.addWidget(self.xlsx_engine_row)
++
          self.progress = QProgressBar()
          self.progress.setVisible(False)
          root.addWidget(self.progress)
@@ -826,7 +983,7 @@ index 435325f..a4f72b4 100644
          )
          footer.setObjectName("footer")
          footer.setWordWrap(True)
-@@ -287,7 +342,7 @@ class MainWindow(QWidget):
+@@ -287,7 +377,7 @@ class MainWindow(QWidget):
          if initial:
              self.start(initial)
  
@@ -835,7 +992,7 @@ index 435325f..a4f72b4 100644
  
      def _build_header(self, ratio: float) -> QHBoxLayout:
          header = QHBoxLayout()
-@@ -307,19 +362,23 @@ class MainWindow(QWidget):
+@@ -307,19 +397,29 @@ class MainWindow(QWidget):
          text.addWidget(title)
          text.addWidget(tagline)
          header.addLayout(text)
@@ -850,7 +1007,13 @@ index 435325f..a4f72b4 100644
 -    # -- Conversion ----------------------------------------------------------
 +    def _on_mode_changed(self) -> None:
 +        is_xlsx = self.mode_combo.currentData() == "xlsx"
-+        self.sheet_per_table_cb.setVisible(is_xlsx)
++        self.xlsx_engine_row.setVisible(is_xlsx)
++        self._on_xlsx_engine_changed()
++
++    def _on_xlsx_engine_changed(self) -> None:
++        is_xlsx = self.mode_combo.currentData() == "xlsx"
++        is_direct_builtin = self.xlsx_engine_combo.currentData() == "builtin"
++        self.sheet_per_table_cb.setVisible(is_xlsx and is_direct_builtin)
 +
 +    # -- Конвертация ---------------------------------------------------------
  
@@ -862,7 +1025,7 @@ index 435325f..a4f72b4 100644
          )
          if paths:
              self.start([Path(p) for p in paths])
-@@ -329,23 +388,28 @@ class MainWindow(QWidget):
+@@ -329,23 +429,30 @@ class MainWindow(QWidget):
              return
          if self._thread is not None:
              QMessageBox.information(
@@ -876,6 +1039,7 @@ index 435325f..a4f72b4 100644
  
 +        output_format = self.mode_combo.currentData() or "auto"
 +        sheet_per_table = self.sheet_per_table_cb.isChecked()
++        xlsx_engine = self.xlsx_engine_combo.currentData() or "builtin"
 +
          self.output.clear()
          self.progress.setVisible(True)
@@ -888,6 +1052,7 @@ index 435325f..a4f72b4 100644
 +            files,
 +            output_format=output_format,
 +            sheet_per_table=sheet_per_table,
++            xlsx_engine=xlsx_engine,
 +        )
          self._worker.moveToThread(self._thread)
 -
@@ -897,7 +1062,7 @@ index 435325f..a4f72b4 100644
          self._thread.finished.connect(self._worker.deleteLater)
          self._worker.progress.connect(self._on_progress)
          self._worker.file_done.connect(self.output.append)
-@@ -355,13 +419,12 @@ class MainWindow(QWidget):
+@@ -355,13 +462,12 @@ class MainWindow(QWidget):
  
      def _on_progress(self, index: int, total: int, name: str) -> None:
          self.progress.setValue(index - 1)
@@ -914,7 +1079,7 @@ index 435325f..a4f72b4 100644
          self._teardown()
          if self._closing:
              self.close()
-@@ -370,7 +433,7 @@ class MainWindow(QWidget):
+@@ -370,7 +476,7 @@ class MainWindow(QWidget):
          if self._thread is not None:
              self._thread.quit()
              if not self._thread.wait(10_000):
@@ -923,7 +1088,7 @@ index 435325f..a4f72b4 100644
              self._thread.deleteLater()
          self._thread = None
          self._worker = None
-@@ -379,19 +442,19 @@ class MainWindow(QWidget):
+@@ -379,19 +485,19 @@ class MainWindow(QWidget):
          if self._worker is None:
              event.accept()
              return
@@ -948,7 +1113,7 @@ index 435325f..a4f72b4 100644
          and Path(a).suffix.lower() in SUPPORTED_INPUT
      ]
      app = QApplication.instance() or QApplication(argv)
-@@ -400,7 +463,6 @@ def run(argv: list[str] | None = None) -> int:
+@@ -400,7 +506,6 @@ def run(argv: list[str] | None = None) -> int:
      font = QFont()
      font.setPointSize(10)
      app.setFont(font)
@@ -956,7 +1121,7 @@ index 435325f..a4f72b4 100644
      window = MainWindow(initial)
      window.show()
      _install_sigint(app, window)
-@@ -408,31 +470,18 @@ def run(argv: list[str] | None = None) -> int:
+@@ -408,31 +513,18 @@ def run(argv: list[str] | None = None) -> int:
  
  
  def _install_sigint(app: QApplication, window: MainWindow) -> None:
@@ -994,7 +1159,7 @@ index 435325f..a4f72b4 100644
          window.close()
          if window.isHidden() or not window.isVisible():
              app.quit()
-@@ -441,13 +490,9 @@ def _install_sigint(app: QApplication, window: MainWindow) -> None:
+@@ -441,13 +533,9 @@ def _install_sigint(app: QApplication, window: MainWindow) -> None:
          try:
              signal.signal(sig, handler)
          except (ValueError, OSError, AttributeError) as exc:
@@ -1010,22 +1175,770 @@ index 435325f..a4f72b4 100644
      heartbeat.timeout.connect(lambda: None)
 -    app._sigint_timer = heartbeat  # empêche la collecte du timer
 +    app._sigint_timer = heartbeat  # сохраняем ссылку от сборки мусора
+diff --git a/colibri_converter/render/html_writer.py b/colibri_converter/render/html_writer.py
+new file mode 100644
+index 0000000..81d6454
+--- /dev/null
++++ b/colibri_converter/render/html_writer.py
+@@ -0,0 +1,736 @@
++"""Рендерер DocModel -> Office HTML и парсер HTML -> XLSX (openpyxl).
++
++Используется в режиме «DOCX -> HTML -> Excel»:
++  - на Windows с MS Office Word/Excel выполняют нативную цепочку;
++  - без MS Office (Linux/macOS или Windows без Office) этот модуль
++    выполняет полностью автономную конвертацию DocModel -> HTML -> .xlsx
++    без новых зависимостей (только стандартный html.parser + openpyxl).
++"""
++
++from __future__ import annotations
++
++import html
++import re
++from html.parser import HTMLParser
++from pathlib import Path
++
++from openpyxl import Workbook
++from openpyxl.styles import Alignment, Border, Color, Font, PatternFill, Side
++from openpyxl.utils import get_column_letter
++
++from .model import (
++    BorderSide,
++    CellBorders,
++    DocModel,
++    Paragraph,
++    Run,
++    Table,
++    TableCell,
++)
++from .xlsx_writer import (
++    _DEFAULT_COL_WIDTH_PT,
++    _DEFAULT_FONT_NAME,
++    _DEFAULT_FONT_SIZE,
++    _FORMULA_PREFIXES,
++    _MAX_ROW_HEIGHT_PT,
++    _MIN_ROW_HEIGHT_PT,
++    _SAFE_LINK_PREFIXES,
++    _clean_hex,
++    _dominant_run,
++    _eff_font_name,
++    _estimate_row_height_pt,
++    _extract_runs,
++    _flatten_paragraphs,
++    _parse_numeric,
++    _pt_to_xl_width,
++    _sanitize_sheet_title,
++    _split_paragraph_cells,
++    _table_grid_info,
++)
++
++# --------------------------------------------------------------------------
++# 1. DocModel -> Office HTML (совместимый с Microsoft Excel)
++# --------------------------------------------------------------------------
++
++_CSS_BORDER_STYLE = {
++    "single": "solid",
++    "thin": "solid",
++    "medium": "solid",
++    "thick": "solid",
++    "hairline": "solid",
++    "double": "double",
++    "dashed": "dashed",
++    "dotted": "dotted",
++    "dashdot": "dashed",
++    "dashdotdot": "dotted",
++    "none": "none",
++    "nil": "none",
++}
++
++_NAMED_COLORS = {
++    "black": "000000",
++    "white": "FFFFFF",
++    "red": "FF0000",
++    "green": "008000",
++    "blue": "0000FF",
++    "yellow": "FFFF00",
++    "gray": "808080",
++    "grey": "808080",
++    "silver": "C0C0C0",
++    "maroon": "800000",
++    "navy": "000080",
++    "teal": "008080",
++    "purple": "800080",
++    "aqua": "00FFFF",
++    "fuchsia": "FF00FF",
++    "lime": "00FF00",
++    "olive": "808000",
++    "orange": "FFA500",
++    "windowtext": "000000",
++}
++
++_RGB_RE = re.compile(r"rgb\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", re.IGNORECASE)
++_NUM_UNIT_RE = re.compile(r"([\d.]+)\s*(pt|px|in|cm|mm|em|%|)", re.IGNORECASE)
++
++
++def _css_border(side: BorderSide | None, prop: str) -> str | None:
++    if side is None:
++        return None
++    st = _CSS_BORDER_STYLE.get((side.style or "").lower(), "solid")
++    if st == "none":
++        return f"{prop}:none"
++    sz = max(0.5, side.size_pt or 0.5)
++    color = _clean_hex(side.color_hex) or "000000"
++    return f"{prop}:{sz:.1f}pt {st} #{color}"
++
++
++def _resolve_html_borders_css(
++    table: Table,
++    cell: TableCell,
++    r_idx: int,
++    c_start: int,
++    c_end: int,
++    row_count: int,
++    col_count: int,
++) -> list[str]:
++    tb: CellBorders | None = table.borders
++    cb: CellBorders | None = cell.borders
++    top = cb.top if (cb and cb.top is not None) else (
++        tb.top if (tb and r_idx == 0) else table.inside_h
++    )
++    bottom = cb.bottom if (cb and cb.bottom is not None) else (
++        tb.bottom if (tb and r_idx == row_count - 1) else table.inside_h
++    )
++    left = cb.left if (cb and cb.left is not None) else (
++        tb.left if (tb and c_start == 0) else table.inside_v
++    )
++    right = cb.right if (cb and cb.right is not None) else (
++        tb.right if (tb and c_end == col_count - 1) else table.inside_v
++    )
++    out: list[str] = []
++    for side, prop in (
++        (top, "border-top"),
++        (bottom, "border-bottom"),
++        (left, "border-left"),
++        (right, "border-right"),
++    ):
++        decl = _css_border(side, prop)
++        if decl:
++            out.append(decl)
++    return out
++
++
++def _format_run_html(r: Run) -> str:
++    txt = html.escape(r.text).replace("\n", "<br/>").replace("\t", "&#160;&#160;&#160;&#160;")
++    if not txt:
++        return ""
++    styles: list[str] = []
++    fname = _eff_font_name(r).replace("'", "")
++    if fname:
++        styles.append(f"font-family:'{html.escape(fname)}',sans-serif")
++    if r.font_size_pt:
++        styles.append(f"font-size:{r.font_size_pt:.1f}pt")
++    color = _clean_hex(r.color_hex)
++    if color:
++        styles.append(f"color:#{color}")
++    hl = _clean_hex(r.highlight_hex)
++    if hl:
++        styles.append(f"background-color:#{hl}")
++    if r.bold:
++        styles.append("font-weight:bold")
++    if r.italic:
++        styles.append("font-style:italic")
++    decos: list[str] = []
++    if r.underline:
++        decos.append("underline")
++    if r.strike:
++        decos.append("line-through")
++    if decos:
++        styles.append(f"text-decoration:{' '.join(decos)}")
++    span = f'<span style="{";".join(styles)}">{txt}</span>' if styles else txt
++    if r.hyperlink_url and r.hyperlink_url.strip().lower().startswith(_SAFE_LINK_PREFIXES):
++        href = html.escape(r.hyperlink_url.strip(), quote=True)
++        return f'<a href="{href}">{span}</a>'
++    return span
++
++
++def _render_table_html(table: Table) -> str:
++    if not table.rows:
++        return ""
++    col_count, widths = _table_grid_info(table)
++    row_count = len(table.rows)
++    total_w = sum(widths)
++
++    parts = [
++        f'<table style="border-collapse:collapse;table-layout:fixed;width:{total_w:.1f}pt;">',
++        "<colgroup>",
++    ]
++    for w in widths:
++        parts.append(f'<col style="width:{max(12.0, w):.1f}pt;"/>')
++    parts.append("</colgroup>")
++
++    # Подсчёт rowspan для вертикальных объединений
++    owner_at: dict[tuple[int, int], tuple[int, int]] = {}
++    rowspans: dict[tuple[int, int], int] = {}
++    for r_idx, row in enumerate(table.rows):
++        c_idx = max(0, row.grid_before)
++        for cell in row.cells:
++            span = max(1, cell.col_span)
++            if cell.is_merge_continuation:
++                owner = owner_at.get((r_idx - 1, c_idx))
++                if owner is not None:
++                    rowspans[owner] = max(rowspans.get(owner, 1), r_idx - owner[0] + 1)
++                    for cc in range(c_idx, c_idx + span):
++                        owner_at[(r_idx, cc)] = owner
++                    c_idx += span
++                    continue
++            owner = (r_idx, c_idx)
++            rowspans[owner] = 1
++            for cc in range(c_idx, c_idx + span):
++                owner_at[(r_idx, cc)] = owner
++            c_idx += span
++
++    for r_idx, row in enumerate(table.rows):
++        tr_style = f' style="height:{row.height_pt:.1f}pt;"' if (row.height_pt or 0) > 0 else ""
++        parts.append(f"<tr{tr_style}>")
++        if row.grid_before > 0:
++            parts.append(f'<td colspan="{row.grid_before}" style="border:none;"></td>')
++        c_idx = max(0, row.grid_before)
++        for cell in row.cells:
++            span = max(1, cell.col_span)
++            if cell.is_merge_continuation and owner_at.get((r_idx - 1, c_idx)) is not None:
++                c_idx += span
++                continue
++            rs = rowspans.get((r_idx, c_idx), 1)
++            paras = _flatten_paragraphs(cell.blocks)
++            text, runs, _ = _extract_runs(paras)
++            dom = _dominant_run(runs)
++
++            styles: list[str] = []
++            w_span = sum(widths[c_idx : c_idx + span])
++            styles.append(f"width:{max(12.0, w_span):.1f}pt")
++            fill = _clean_hex(cell.shading_hex) or _clean_hex(table.default_shading_hex)
++            if fill:
++                styles.append(f"background-color:#{fill}")
++            fname = _eff_font_name(dom).replace("'", "")
++            styles.append(f"font-family:'{html.escape(fname)}',sans-serif")
++            styles.append(f"font-size:{(dom.font_size_pt or _DEFAULT_FONT_SIZE):.1f}pt")
++            if dom.bold:
++                styles.append("font-weight:bold")
++            if dom.italic:
++                styles.append("font-style:italic")
++            color = _clean_hex(dom.color_hex)
++            if color:
++                styles.append(f"color:#{color}")
++            first_p = next(
++                (p for p in paras if p.items), paras[0] if paras else None
++            )
++            h_align = first_p.alignment if first_p else "left"
++            v_align = cell.v_align or "middle"
++            if v_align == "center":
++                v_align = "middle"
++            styles.append(f"text-align:{h_align}")
++            styles.append(f"vertical-align:{v_align}")
++            styles.append("white-space:normal")
++            styles.extend(
++                _resolve_html_borders_css(
++                    table, cell, r_idx, c_idx, c_idx + span - 1, row_count, col_count
++                )
++            )
++            # Явно помечаем коды/ведущие нули как текст для Excel
++            if text.strip() and text.strip()[0] in _FORMULA_PREFIXES:
++                styles.append("mso-number-format:'\\@'")
++            elif (
++                len(text.strip()) > 1
++                and text.strip().isdigit()
++                and text.strip().startswith("0")
++            ):
++                styles.append("mso-number-format:'\\@'")
++
++            attrs = []
++            if span > 1:
++                attrs.append(f'colspan="{span}"')
++            if rs > 1:
++                attrs.append(f'rowspan="{rs}"')
++            attr_str = (" " + " ".join(attrs)) if attrs else ""
++            inner = "".join(_format_run_html(r) for r in runs)
++            parts.append(f'<td{attr_str} style="{";".join(styles)};">{inner}</td>')
++            c_idx += span
++        if row.grid_after > 0:
++            parts.append(f'<td colspan="{row.grid_after}" style="border:none;"></td>')
++        parts.append("</tr>")
++    parts.append("</table>")
++    return "\n".join(parts)
++
++
++def _render_paragraph_html(para: Paragraph) -> str:
++    segs, was_split = _split_paragraph_cells(para)
++    if was_split and len(segs) >= 2:
++        cells = []
++        for seg_runs in segs:
++            inner = "".join(_format_run_html(r) for r in seg_runs)
++            cells.append(f'<td style="border:none;vertical-align:middle;">{inner}</td>')
++        return (
++            '<table style="border-collapse:collapse;width:100%;"><tr>'
++            + "".join(cells)
++            + "</tr></table>"
++        )
++    _, runs, _ = _extract_runs([para])
++    inner = "".join(_format_run_html(r) for r in runs)
++    if not inner.strip():
++        return ""
++    styles = [f"text-align:{para.alignment}"]
++    if para.indent_left_pt > 0:
++        styles.append(f"margin-left:{para.indent_left_pt:.1f}pt")
++    return f'<p style="{";".join(styles)};">{inner}</p>'
++
++
++def render(model: DocModel, dst: Path) -> None:
++    """Сохраняет `DocModel` в Office-совместимый HTML-файл `dst`."""
++    title = html.escape(model.title or "Документ")
++    body_parts: list[str] = []
++    for sec in model.sections:
++        for block in sec.blocks:
++            if isinstance(block, Table):
++                h = _render_table_html(block)
++                if h:
++                    body_parts.append(h)
++            elif isinstance(block, Paragraph):
++                h = _render_paragraph_html(block)
++                if h:
++                    body_parts.append(h)
++
++    doc_html = (
++        '<html xmlns:o="urn:schemas-microsoft-com:office:office" '
++        'xmlns:x="urn:schemas-microsoft-com:office:excel" '
++        'xmlns="http://www.w3.org/TR/REC-html40">\n'
++        "<head>\n"
++        '<meta http-equiv="Content-Type" content="text/html; charset=utf-8"/>\n'
++        f"<title>{title}</title>\n"
++        "<!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ExcelWorksheets>"
++        f"<x:ExcelWorksheet><x:Name>{title[:31]}</x:Name>"
++        "<x:WorksheetOptions><x:DisplayGridlines/></x:WorksheetOptions>"
++        "</x:ExcelWorksheet></x:ExcelWorksheets></x:ExcelWorkbook></xml><![endif]-->\n"
++        "</head>\n"
++        "<body>\n"
++        + "\n".join(body_parts)
++        + "\n</body>\n</html>\n"
++    )
++    dst.parent.mkdir(parents=True, exist_ok=True)
++    dst.write_text(doc_html, encoding="utf-8")
++
++
++# --------------------------------------------------------------------------
++# 2. HTML -> XLSX (stdlib html.parser + openpyxl, автономный fallback)
++# --------------------------------------------------------------------------
++
++
++def _parse_css_decls(style: str) -> dict[str, str]:
++    out: dict[str, str] = {}
++    for chunk in (style or "").split(";"):
++        if ":" not in chunk:
++            continue
++        k, v = chunk.split(":", 1)
++        key = k.strip().lower()
++        if key:
++            out[key] = v.strip()
++    return out
++
++
++def _css_len_to_pt(raw: str | None) -> float | None:
++    if not raw:
++        return None
++    m = _NUM_UNIT_RE.search(raw.strip())
++    if not m:
++        return None
++    try:
++        val = float(m.group(1))
++    except ValueError:
++        return None
++    unit = (m.group(2) or "px").lower()
++    if unit == "pt":
++        return val
++    if unit == "px" or unit == "":
++        return val * 0.75
++    if unit == "in":
++        return val * 72.0
++    if unit == "cm":
++        return val * 28.346
++    if unit == "mm":
++        return val * 2.8346
++    if unit == "em":
++        return val * 11.0
++    return None
++
++
++def _css_color_to_hex(raw: str | None) -> str | None:
++    if not raw:
++        return None
++    val = raw.strip().lower()
++    if val in ("none", "transparent", "inherit", "initial", "auto", ""):
++        return None
++    if val in _NAMED_COLORS:
++        return _NAMED_COLORS[val]
++    if val.startswith("#"):
++        h = val[1:]
++        if len(h) == 3:
++            h = "".join(ch * 2 for ch in h)
++        return _clean_hex(h)
++    m = _RGB_RE.match(val)
++    if m:
++        r, g, b = (max(0, min(255, int(m.group(i)))) for i in (1, 2, 3))
++        return f"{r:02X}{g:02X}{b:02X}"
++    return _clean_hex(val)
++
++
++def _css_border_to_side(raw: str | None) -> Side:
++    if not raw:
++        return Side()
++    low = raw.strip().lower()
++    if "none" in low or "hidden" in low:
++        return Side()
++    parts = low.split()
++    size_pt = 0.5
++    style = "thin"
++    color_hex = "000000"
++    for p in parts:
++        if p == "double":
++            style = "double"
++        elif p == "dashed":
++            style = "dashed"
++        elif p == "dotted":
++            style = "dotted"
++        elif _NUM_UNIT_RE.fullmatch(p):
++            parsed = _css_len_to_pt(p)
++            if parsed is not None:
++                size_pt = parsed
++        else:
++            c = _css_color_to_hex(p)
++            if c:
++                color_hex = c
++    if style == "thin":
++        if size_pt >= 2.25:
++            style = "thick"
++        elif size_pt >= 1.25:
++            style = "medium"
++    return Side(style=style, color=Color(rgb=f"FF{color_hex}"))
++
++
++def _parse_font_family(raw: str | None) -> str:
++    if not raw:
++        return _DEFAULT_FONT_NAME
++    first = raw.split(",", 1)[0].strip().strip("'\"")
++    return first or _DEFAULT_FONT_NAME
++
++
++class _HtmlTableParser(HTMLParser):
++    def __init__(self) -> None:
++        super().__init__(convert_charrefs=True)
++        self.blocks: list[tuple[str, object]] = []
++        self._in_table = 0
++        self._cur_table: dict | None = None
++        self._cur_row: dict | None = None
++        self._cur_cell: dict | None = None
++        self._cur_para: dict | None = None
++        self._style_stack: list[dict[str, str]] = []
++        self._in_style_or_head = 0
++
++    def _merged_style(self) -> dict[str, str]:
++        out: dict[str, str] = {}
++        for d in self._style_stack:
++            out.update(d)
++        return out
++
++    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
++        t = tag.lower()
++        ad = {k.lower(): (v or "") for k, v in attrs}
++        css = _parse_css_decls(ad.get("style", ""))
++        if t in ("head", "style", "script", "title"):
++            self._in_style_or_head += 1
++            return
++        if self._in_style_or_head:
++            return
++
++        if t in ("b", "strong"):
++            css.setdefault("font-weight", "bold")
++        elif t in ("i", "em"):
++            css.setdefault("font-style", "italic")
++        elif t == "u":
++            css.setdefault("text-decoration", "underline")
++        elif t in ("s", "strike", "del"):
++            css.setdefault("text-decoration", "line-through")
++        self._style_stack.append(css)
++
++        if t == "table":
++            self._in_table += 1
++            if self._in_table == 1:
++                self._cur_table = {"col_widths": [], "rows": []}
++            return
++        if self._in_table == 1 and self._cur_table is not None:
++            if t == "col":
++                w = _css_len_to_pt(css.get("width") or ad.get("width"))
++                self._cur_table["col_widths"].append(w or _DEFAULT_COL_WIDTH_PT)
++            elif t == "tr":
++                h = _css_len_to_pt(css.get("height") or ad.get("height"))
++                self._cur_row = {"height_pt": h, "cells": []}
++            elif t in ("td", "th") and self._cur_row is not None:
++                try:
++                    cs = max(1, int(ad.get("colspan") or 1))
++                except ValueError:
++                    cs = 1
++                try:
++                    rs = max(1, int(ad.get("rowspan") or 1))
++                except ValueError:
++                    rs = 1
++                w = _css_len_to_pt(css.get("width") or ad.get("width"))
++                cell_style = dict(css)
++                if t == "th":
++                    cell_style.setdefault("font-weight", "bold")
++                self._cur_cell = {
++                    "colspan": cs,
++                    "rowspan": rs,
++                    "width_pt": w,
++                    "style": cell_style,
++                    "text_parts": [],
++                    "text_styles": [],
++                }
++            elif t == "br" and self._cur_cell is not None:
++                self._cur_cell["text_parts"].append("\n")
++                self._cur_cell["text_styles"].append(self._merged_style())
++            return
++
++        if t in ("p", "h1", "h2", "h3", "h4", "div") and self._in_table == 0:
++            p_css = dict(css)
++            if t in ("h1", "h2", "h3"):
++                p_css.setdefault("font-weight", "bold")
++            self._cur_para = {"style": p_css, "parts": [], "styles": []}
++        elif t == "br" and self._cur_para is not None:
++            self._cur_para["parts"].append("\n")
++            self._cur_para["styles"].append(self._merged_style())
++
++    def handle_endtag(self, tag: str) -> None:
++        t = tag.lower()
++        if t in ("head", "style", "script", "title"):
++            self._in_style_or_head = max(0, self._in_style_or_head - 1)
++            return
++        if self._in_style_or_head:
++            return
++        if t == "table":
++            if self._in_table == 1 and self._cur_table is not None:
++                self.blocks.append(("table", self._cur_table))
++                self._cur_table = None
++            self._in_table = max(0, self._in_table - 1)
++        elif t in ("td", "th") and self._in_table == 1 and self._cur_cell is not None:
++            if self._cur_row is not None:
++                self._cur_row["cells"].append(self._cur_cell)
++            self._cur_cell = None
++        elif t == "tr" and self._in_table == 1 and self._cur_row is not None:
++            if self._cur_table is not None and self._cur_row["cells"]:
++                self._cur_table["rows"].append(self._cur_row)
++            self._cur_row = None
++        elif t in ("p", "h1", "h2", "h3", "h4", "div") and self._cur_para is not None:
++            txt = "".join(self._cur_para["parts"]).strip()
++            if txt:
++                self.blocks.append(("para", self._cur_para))
++            self._cur_para = None
++        if self._style_stack:
++            self._style_stack.pop()
++
++    def handle_data(self, data: str) -> None:
++        if self._in_style_or_head:
++            return
++        st = self._merged_style()
++        if self._cur_cell is not None:
++            self._cur_cell["text_parts"].append(data)
++            self._cur_cell["text_styles"].append(st)
++        elif self._cur_para is not None:
++            self._cur_para["parts"].append(data)
++            self._cur_para["styles"].append(st)
++
++
++def _html_style_to_font(css: dict[str, str]) -> Font:
++    name = _parse_font_family(css.get("font-family"))
++    size = _css_len_to_pt(css.get("font-size")) or _DEFAULT_FONT_SIZE
++    fw = (css.get("font-weight") or "").lower()
++    bold = fw in ("bold", "bolder", "600", "700", "800", "900")
++    italic = (css.get("font-style") or "").lower() in ("italic", "oblique")
++    td = (css.get("text-decoration") or "").lower()
++    underline = "single" if "underline" in td else None
++    strike = "line-through" in td
++    color_hex = _css_color_to_hex(css.get("color"))
++    return Font(
++        name=name,
++        size=round(size, 1),
++        bold=bold,
++        italic=italic,
++        underline=underline,
++        strike=strike,
++        color=Color(rgb=f"FF{color_hex}") if color_hex else None,
++    )
++
++
++def _html_style_to_border(css: dict[str, str]) -> Border:
++    all_b = _css_border_to_side(css.get("border"))
++    top = _css_border_to_side(css.get("border-top")) if "border-top" in css else all_b
++    bottom = _css_border_to_side(css.get("border-bottom")) if "border-bottom" in css else all_b
++    left = _css_border_to_side(css.get("border-left")) if "border-left" in css else all_b
++    right = _css_border_to_side(css.get("border-right")) if "border-right" in css else all_b
++    return Border(top=top, bottom=bottom, left=left, right=right)
++
++
++def html_to_xlsx(
++    html_path: Path,
++    dst_xlsx: Path,
++    *,
++    sheet_title: str = "Документ",
++) -> None:
++    """Преобразует HTML (от Word или html_writer) в стилизованный .xlsx через openpyxl."""
++    raw = html_path.read_text(encoding="utf-8", errors="replace")
++    parser = _HtmlTableParser()
++    parser.feed(raw)
++
++    wb = Workbook()
++    ws = wb.active
++    ws.title = _sanitize_sheet_title(sheet_title, set(), fallback="Документ")
++    ws.sheet_format.defaultRowHeight = _MIN_ROW_HEIGHT_PT
++
++    row_cursor = 1
++    col_widths_pt: dict[int, float] = {}
++    max_cols = 1
++
++    for kind, data in parser.blocks:
++        if kind == "table":
++            tbl = data
++            occupied: set[tuple[int, int]] = set()
++            if row_cursor > 1:
++                row_cursor += 1
++            for r_off, row in enumerate(tbl["rows"]):
++                xl_r = row_cursor + r_off
++                xl_c = 1
++                est_h = row["height_pt"] or _MIN_ROW_HEIGHT_PT
++                for cell in row["cells"]:
++                    while (xl_r, xl_c) in occupied:
++                        xl_c += 1
++                    cs = cell["colspan"]
++                    rs = cell["rowspan"]
++                    max_cols = max(max_cols, xl_c + cs - 1)
++                    for rr in range(xl_r, xl_r + rs):
++                        for cc in range(xl_c, xl_c + cs):
++                            occupied.add((rr, cc))
++                    if cell["width_pt"] and cs == 1:
++                        col_widths_pt[xl_c] = max(col_widths_pt.get(xl_c, 0.0), cell["width_pt"])
++
++                    css = dict(cell["style"])
++                    for st in cell["text_styles"]:
++                        for k in ("font-family", "font-size", "font-weight", "font-style", "color"):
++                            if k in st and k not in css:
++                                css[k] = st[k]
++
++                    text = "".join(cell["text_parts"]).replace("\t", "    ").strip()
++                    xl_cell = ws.cell(row=xl_r, column=xl_c)
++                    num_val, num_fmt = _parse_numeric(text)
++                    if num_val is not None:
++                        xl_cell.value = num_val
++                        if num_fmt:
++                            xl_cell.number_format = num_fmt
++                    elif text and text[0] in _FORMULA_PREFIXES:
++                        xl_cell.value = text
++                        xl_cell.data_type = "s"
++                        xl_cell.number_format = "@"
++                    else:
++                        xl_cell.value = text
++
++                    font = _html_style_to_font(css)
++                    xl_cell.font = font
++                    h_align = (css.get("text-align") or "left").lower()
++                    if h_align not in ("left", "center", "right", "justify"):
++                        h_align = "left"
++                    v_raw = (css.get("vertical-align") or "middle").lower()
++                    v_align = "center" if v_raw in ("middle", "center") else (
++                        "top" if v_raw == "top" else "bottom"
++                    )
++                    xl_cell.alignment = Alignment(
++                        horizontal=h_align, vertical=v_align, wrap_text=True
++                    )
++
++                    bg = _css_color_to_hex(css.get("background-color") or css.get("background"))
++                    fill = PatternFill("solid", start_color=bg, end_color=bg) if bg else None
++                    border = _html_style_to_border(css)
++                    for rr in range(xl_r, xl_r + rs):
++                        for cc in range(xl_c, xl_c + cs):
++                            target = ws.cell(row=rr, column=cc)
++                            if fill is not None:
++                                target.fill = fill
++                            target.border = border
++                    if cs > 1 or rs > 1:
++                        ws.merge_cells(
++                            start_row=xl_r,
++                            start_column=xl_c,
++                            end_row=xl_r + rs - 1,
++                            end_column=xl_c + cs - 1,
++                        )
++                    w_pt = cell["width_pt"] or col_widths_pt.get(xl_c, _DEFAULT_COL_WIDTH_PT)
++                    est_h = max(
++                        est_h,
++                        _estimate_row_height_pt(text, w_pt, float(font.size or 11.0)) / rs,
++                    )
++                    xl_c += cs
++                dim = ws.row_dimensions[xl_r]
++                dim.height = round(min(_MAX_ROW_HEIGHT_PT, est_h), 1)
++                dim.customHeight = True
++
++            for idx, w in enumerate(tbl["col_widths"], start=1):
++                col_widths_pt[idx] = max(col_widths_pt.get(idx, 0.0), w)
++            row_cursor += len(tbl["rows"])
++
++        elif kind == "para":
++            p = data
++            txt = "".join(p["parts"]).replace("\t", "    ").strip()
++            if not txt:
++                continue
++            css = dict(p["style"])
++            for st in p["styles"]:
++                for k in ("font-family", "font-size", "font-weight", "font-style", "color"):
++                    if k in st and k not in css:
++                        css[k] = st[k]
++            xl_cell = ws.cell(row=row_cursor, column=1)
++            xl_cell.value = txt
++            font = _html_style_to_font(css)
++            xl_cell.font = font
++            h_align = (css.get("text-align") or "left").lower()
++            if h_align not in ("left", "center", "right", "justify"):
++                h_align = "left"
++            xl_cell.alignment = Alignment(horizontal=h_align, vertical="center", wrap_text=True)
++            dim = ws.row_dimensions[row_cursor]
++            dim.height = _estimate_row_height_pt(txt, 480.0, float(font.size or 11.0))
++            dim.customHeight = True
++            row_cursor += 1
++
++    for c_idx in range(1, max_cols + 1):
++        w_pt = col_widths_pt.get(c_idx, _DEFAULT_COL_WIDTH_PT)
++        dim = ws.column_dimensions[get_column_letter(c_idx)]
++        dim.width = _pt_to_xl_width(w_pt)
++        dim.customWidth = True
++
++    dst_xlsx.parent.mkdir(parents=True, exist_ok=True)
++    wb.save(str(dst_xlsx))
 diff --git a/colibri_converter/render/model.py b/colibri_converter/render/model.py
-index e45b1c1..d85cd7d 100644
+index e45b1c1..15e8342 100644
 --- a/colibri_converter/render/model.py
 +++ b/colibri_converter/render/model.py
-@@ -35,6 +35,7 @@ class Run:
+@@ -33,8 +33,10 @@ class Run:
+     superscript: bool = False
+     subscript: bool = False
      font_name: str = "Liberation Sans"
++    original_font_name: str | None = None  # nom OOXML brut (Excel/HTML)
      font_size_pt: float = 11.0
      color_hex: str | None = None  # "RRGGBB" ; None = couleur par défaut (encre du thème)
 +    highlight_hex: str | None = None  # surlignage w:highlight / fond de run ("RRGGBB")
      hyperlink_url: str | None = None
  
  
-@@ -81,23 +82,51 @@ class Paragraph:
+@@ -79,6 +81,22 @@ class Paragraph:
+     outline_level: int | None = None  # niveau de titre (0 = Titre 1), pour les signets PDF
+     page_break_before: bool = False
      keep_with_next: bool = False
- 
- 
++    tab_stops_pt: list[float] = field(default_factory=list)
++
++
 +@dataclass
 +class BorderSide:
 +    style: str = "single"  # OOXML: single, double, dashed, dotted, thick, none, nil...
@@ -1039,11 +1952,10 @@ index e45b1c1..d85cd7d 100644
 +    bottom: BorderSide | None = None
 +    left: BorderSide | None = None
 +    right: BorderSide | None = None
-+
-+
+ 
+ 
  @dataclass
- class TableCell:
-     blocks: list[Block] = field(default_factory=list)
+@@ -87,17 +105,35 @@ class TableCell:
      col_span: int = 1
      is_merge_continuation: bool = False  # vMerge="continue" : fusionnée avec la cellule au-dessus
      shading_hex: str | None = None
@@ -1061,6 +1973,9 @@ index e45b1c1..d85cd7d 100644
      cells: list[TableCell] = field(default_factory=list)
 +    height_pt: float | None = None
 +    is_header: bool = False
++    height_rule: str | None = None  # "exact" | "atLeast" | "auto"
++    grid_before: int = 0
++    grid_after: int = 0
  
  
  @dataclass
@@ -1071,11 +1986,135 @@ index e45b1c1..d85cd7d 100644
 +    inside_h: BorderSide | None = None
 +    inside_v: BorderSide | None = None
 +    default_shading_hex: str | None = None
++    width_pt: float | None = None
++    indent_left_pt: float = 0.0
  
  
  Block = Paragraph | Table
+diff --git a/colibri_converter/render/office_html.py b/colibri_converter/render/office_html.py
+new file mode 100644
+index 0000000..12b135c
+--- /dev/null
++++ b/colibri_converter/render/office_html.py
+@@ -0,0 +1,116 @@
++"""Мост Windows COM (Word -> Filtered HTML -> Excel .xlsx) через PowerShell.
++
++Запускается ТОЛЬКО когда пользователь явно включил опцию «Через HTML».
++Не требует дополнительных Python-пакетов (pywin32 не нужен): использует
++встроенный powershell.exe с передачей путей через переменные окружения
++(без подстановки имён файлов в код скрипта) и принудительно отключает
++выполнение макросов (AutomationSecurity = 3).
++"""
++
++from __future__ import annotations
++
++import logging
++import os
++import shutil
++import subprocess
++from pathlib import Path
++
++log = logging.getLogger("colibri_converter.render.office_html")
++
++_PS_WORD_TO_HTML = r"""
++$ErrorActionPreference = 'Stop'
++$src = $env:COLIBRI_SRC
++$dst = $env:COLIBRI_DST
++$word = $null
++$doc = $null
++try {
++    $word = New-Object -ComObject Word.Application
++    $word.Visible = $false
++    $word.DisplayAlerts = 0
++    # msoAutomationSecurityForceDisable = 3 (запрет любых макросов)
++    $word.AutomationSecurity = 3
++    $doc = $word.Documents.Open($src, $false, $true)
++    # wdFormatFilteredHTML = 10
++    $doc.SaveAs([ref]$dst, [ref]10)
++} finally {
++    if ($null -ne $doc) {
++        $doc.Close([ref]$false)
++        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($doc)
++    }
++    if ($null -ne $word) {
++        $word.Quit([ref]$false)
++        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($word)
++    }
++    [GC]::Collect()
++    [GC]::WaitForPendingFinalizers()
++}
++"""
++
++_PS_HTML_TO_XLSX = r"""
++$ErrorActionPreference = 'Stop'
++$src = $env:COLIBRI_SRC
++$dst = $env:COLIBRI_DST
++$excel = $null
++$wb = $null
++try {
++    $excel = New-Object -ComObject Excel.Application
++    $excel.Visible = $false
++    $excel.DisplayAlerts = $false
++    $excel.AutomationSecurity = 3
++    $wb = $excel.Workbooks.Open($src, 0, $true)
++    # xlOpenXMLWorkbook = 51 (.xlsx)
++    $wb.SaveAs($dst, 51)
++} finally {
++    if ($null -ne $wb) {
++        $wb.Close($false)
++        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wb)
++    }
++    if ($null -ne $excel) {
++        $excel.Quit()
++        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($excel)
++    }
++    [GC]::Collect()
++    [GC]::WaitForPendingFinalizers()
++}
++"""
++
++
++def _powershell_exe() -> str | None:
++    if os.name != "nt":
++        return None
++    return shutil.which("powershell.exe") or shutil.which("powershell")
++
++
++def _run_ps(script: str, src: Path, dst: Path, timeout: int) -> bool:
++    ps = _powershell_exe()
++    if not ps:
++        return False
++    env = os.environ.copy()
++    env["COLIBRI_SRC"] = str(src.resolve())
++    env["COLIBRI_DST"] = str(dst.resolve())
++    try:
++        proc = subprocess.run(
++            [ps, "-NoProfile", "-NonInteractive", "-Command", script],
++            env=env,
++            capture_output=True,
++            text=True,
++            timeout=timeout,
++            check=False,
++        )
++        if proc.returncode != 0:
++            log.debug("COM PowerShell error (%s): %s", proc.returncode, proc.stderr[-300:])
++            return False
++        return dst.is_file() and dst.stat().st_size > 0
++    except (OSError, subprocess.TimeoutExpired) as exc:
++        log.debug("COM PowerShell unavailable/failed: %s", exc)
++        return False
++
++
++def word_docx_to_html(src_docx: Path, dst_html: Path, *, timeout: int = 120) -> bool:
++    """Пробует сохранить .docx как Filtered HTML через установленный MS Word."""
++    return _run_ps(_PS_WORD_TO_HTML, src_docx, dst_html, timeout)
++
++
++def excel_html_to_xlsx(src_html: Path, dst_xlsx: Path, *, timeout: int = 120) -> bool:
++    """Пробует открыть .html и пересохранить как .xlsx через установленный MS Excel."""
++    return _run_ps(_PS_HTML_TO_XLSX, src_html, dst_xlsx, timeout)
 diff --git a/colibri_converter/render/ooxml_parser.py b/colibri_converter/render/ooxml_parser.py
-index 5bb83b1..ef70f82 100644
+index 5bb83b1..020edc5 100644
 --- a/colibri_converter/render/ooxml_parser.py
 +++ b/colibri_converter/render/ooxml_parser.py
 @@ -41,6 +41,8 @@ from .model import (
@@ -1087,15 +2126,166 @@ index 5bb83b1..ef70f82 100644
      TableCell,
      TableRow,
  )
-@@ -394,6 +396,7 @@ def _run_template(run: DocxRun, para_style, ctx: _Ctx) -> Run:
+@@ -155,28 +157,49 @@ def _section_column_count(sec) -> int:
+         return 1
+ 
+ 
++def _rfonts_name(rpr) -> str | None:
++    if rpr is None:
++        return None
++    fonts = rpr.find(qn("w:rFonts"))
++    if fonts is None:
++        return None
++    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
++        val = fonts.get(qn(attr))
++        if val and val.strip():
++            return val.strip()
++    return None
++
++
++def _rpr_size_pt(rpr) -> float | None:
++    if rpr is None:
++        return None
++    for tag in ("w:sz", "w:szCs"):
++        el = rpr.find(qn(tag))
++        if el is not None:
++            val = el.get(qn("w:val"))
++            if val:
++                try:
++                    return int(val) / 2.0  # demi-points -> pt
++                except ValueError:
++                    continue
++    return None
++
++
+ def _doc_defaults(document) -> tuple[str, float]:
+     try:
+         el = document.styles.element.find(qn("w:docDefaults"))
+         if el is None:
+-            return "Liberation Sans", 11.0
++            return "Calibri", 11.0
+         rpr_default = el.find(qn("w:rPrDefault"))
+         name, size = None, None
+         if rpr_default is not None:
+             rpr = rpr_default.find(qn("w:rPr"))
+-            if rpr is not None:
+-                fonts = rpr.find(qn("w:rFonts"))
+-                if fonts is not None:
+-                    name = fonts.get(qn("w:ascii")) or fonts.get(qn("w:hAnsi"))
+-                sz = rpr.find(qn("w:sz"))
+-                if sz is not None:
+-                    val = sz.get(qn("w:val"))
+-                    if val:
+-                        size = int(val) / 2.0  # w:sz est en demi-points
+-        return name or "Liberation Sans", size or 11.0
++            name = _rfonts_name(rpr)
++            size = _rpr_size_pt(rpr)
++        return name or "Calibri", size or 11.0
+     except Exception as exc:
+         log.debug("docDefaults illisible : %s", exc)
+-        return "Liberation Sans", 11.0
++        return "Calibri", 11.0
+ 
+ 
+ def _parse_header_footer(hf, ctx: _Ctx) -> HeaderFooter | None:
+@@ -257,6 +280,24 @@ def _heading_level(style) -> int | None:
+     return None
+ 
+ 
++def _parse_tab_stops_pt(para: DocxParagraph) -> list[float]:
++    stops: list[float] = []
++    ppr = para._p.find(qn("w:pPr"))
++    if ppr is None:
++        return stops
++    tabs = ppr.find(qn("w:tabs"))
++    if tabs is None:
++        return stops
++    for tab in tabs.findall(qn("w:tab")):
++        tval = (tab.get(qn("w:val")) or "").lower()
++        if tval == "clear":
++            continue
++        pos = _twips_to_pt(tab.get(qn("w:pos")))
++        if pos is not None and pos > 0:
++            stops.append(pos)
++    return sorted(set(stops))
++
++
+ def _parse_paragraph(para: DocxParagraph, ctx: _Ctx) -> Paragraph:
+     items = _parse_inline(para, ctx)
+     pf = para.paragraph_format
+@@ -274,6 +315,7 @@ def _parse_paragraph(para: DocxParagraph, ctx: _Ctx) -> Paragraph:
+         outline_level=_heading_level(style),
+         page_break_before=bool(pf.page_break_before),
+         keep_with_next=bool(pf.keep_with_next),
++        tab_stops_pt=_parse_tab_stops_pt(para),
+     )
+ 
+ 
+@@ -319,29 +361,52 @@ def _font_underline(run: DocxRun, para_style) -> bool:
+     return False
+ 
+ 
++def _style_rpr(style):
++    el = getattr(style, "element", None)
++    return el.find(qn("w:rPr")) if el is not None else None
++
++
+ def _font_name(run: DocxRun, para_style, default: str) -> str:
+     if run.font.name:
+         return run.font.name
++    raw = _rfonts_name(run._r.find(qn("w:rPr")))
++    if raw:
++        return raw
+     if run.style is not None:
+         for s in _walk_style_chain(run.style):
+             if s.font.name:
+                 return s.font.name
++            raw = _rfonts_name(_style_rpr(s))
++            if raw:
++                return raw
+     for s in _walk_style_chain(para_style):
+         if s.font.name:
+             return s.font.name
++        raw = _rfonts_name(_style_rpr(s))
++        if raw:
++            return raw
+     return default
+ 
+ 
+ def _font_size_pt(run: DocxRun, para_style, default: float) -> float:
+     if run.font.size is not None:
+         return run.font.size.pt
++    raw = _rpr_size_pt(run._r.find(qn("w:rPr")))
++    if raw is not None:
++        return raw
+     if run.style is not None:
+         for s in _walk_style_chain(run.style):
+             if s.font.size is not None:
+                 return s.font.size.pt
++            raw = _rpr_size_pt(_style_rpr(s))
++            if raw is not None:
++                return raw
+     for s in _walk_style_chain(para_style):
+         if s.font.size is not None:
+             return s.font.size.pt
++        raw = _rpr_size_pt(_style_rpr(s))
++        if raw is not None:
++            return raw
+     return default
+ 
+ 
+@@ -392,8 +457,10 @@ def _run_template(run: DocxRun, para_style, ctx: _Ctx) -> Run:
+         superscript=_font_bool(run, para_style, "superscript"),
+         subscript=_font_bool(run, para_style, "subscript"),
          font_name=resolved_family,
++        original_font_name=raw_name,
          font_size_pt=_font_size_pt(run, para_style, ctx.doc_default_size),
          color_hex=_font_color(run, para_style),
 +        highlight_hex=_run_highlight(run),
      )
  
  
-@@ -470,9 +473,187 @@ def _parse_inline(para: DocxParagraph, ctx: _Ctx) -> list:
+@@ -470,9 +537,199 @@ def _parse_inline(para: DocxParagraph, ctx: _Ctx) -> list:
  
  
  # --------------------------------------------------------------------------
@@ -1212,16 +2402,28 @@ index 5bb83b1..ef70f82 100644
 +        return None
 +
 +
-+def _parse_tc_width_pt(tcpr) -> float | None:
++def _parse_width_el_pt(el, ref_width_pt: float = 480.0) -> float | None:
++    if el is None:
++        return None
++    raw = el.get(qn("w:w"))
++    if not raw:
++        return None
++    wtype = (el.get(qn("w:type")) or "dxa").lower()
++    if wtype == "dxa":
++        return _twips_to_pt(raw)
++    if wtype == "pct":
++        try:
++            # OOXML : cinquantièmes de pourcent (5000 = 100%)
++            return ref_width_pt * (int(raw) / 5000.0)
++        except ValueError:
++            return None
++    return None
++
++
++def _parse_tc_width_pt(tcpr, ref_width_pt: float = 480.0) -> float | None:
 +    if tcpr is None:
 +        return None
-+    tcw = tcpr.find(qn("w:tcW"))
-+    if tcw is None:
-+        return None
-+    wtype = (tcw.get(qn("w:type")) or "dxa").lower()
-+    if wtype == "dxa":
-+        return _twips_to_pt(tcw.get(qn("w:w")))
-+    return None
++    return _parse_width_el_pt(tcpr.find(qn("w:tcW")), ref_width_pt=ref_width_pt)
 +
 +
 +def _parse_margins(mar_el) -> tuple[float | None, float | None, float | None, float | None]:
@@ -1284,7 +2486,7 @@ index 5bb83b1..ef70f82 100644
  
  def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
      tbl = table._tbl
-@@ -480,17 +661,67 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
+@@ -480,17 +737,93 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
      col_widths_pt: list[float] = []
      if grid is not None:
          for gridcol in grid.findall(qn("w:gridCol")):
@@ -1304,9 +2506,15 @@ index 5bb83b1..ef70f82 100644
 +        None,
 +    )
 +    tbl_shd = style_shd
++    tbl_width_pt: float | None = None
++    tbl_indent_pt: float = 0.0
 +
 +    tblpr = tbl.find(qn("w:tblPr"))
 +    if tblpr is not None:
++        tbl_width_pt = _parse_width_el_pt(tblpr.find(qn("w:tblW")), ref_width_pt=480.0)
++        tbl_ind_val = _parse_width_el_pt(tblpr.find(qn("w:tblInd")), ref_width_pt=480.0)
++        if tbl_ind_val is not None and tbl_ind_val > 0:
++            tbl_indent_pt = tbl_ind_val
 +        b_el = tblpr.find(qn("w:tblBorders"))
 +        if b_el is not None:
 +            db, dih, div = _parse_borders_el(b_el)
@@ -1325,20 +2533,40 @@ index 5bb83b1..ef70f82 100644
 +                cleaned = _clean_hex_color(fill)
 +                if cleaned:
 +                    tbl_shd = cleaned
++
++    ref_w = tbl_width_pt if (tbl_width_pt and tbl_width_pt > 0) else 480.0
  
      rows_out: list[TableRow] = []
      for tr in tbl.findall(qn("w:tr")):
 +        row_height_pt: float | None = None
++        height_rule: str | None = None
 +        is_header = False
++        grid_before = 0
++        grid_after = 0
 +        trpr = tr.find(qn("w:trPr"))
 +        if trpr is not None:
 +            th_el = trpr.find(qn("w:trHeight"))
 +            if th_el is not None:
 +                row_height_pt = _twips_to_pt(th_el.get(qn("w:val")))
++                hr = th_el.get(qn("w:hRule"))
++                if hr:
++                    height_rule = hr.strip()
 +            hdr_el = trpr.find(qn("w:tblHeader"))
 +            if hdr_el is not None:
 +                val = (hdr_el.get(qn("w:val")) or "true").lower()
 +                is_header = val not in ("0", "false", "off")
++            gb_el = trpr.find(qn("w:gridBefore"))
++            if gb_el is not None:
++                try:
++                    grid_before = max(0, int(gb_el.get(qn("w:val")) or 0))
++                except ValueError:
++                    grid_before = 0
++            ga_el = trpr.find(qn("w:gridAfter"))
++            if ga_el is not None:
++                try:
++                    grid_after = max(0, int(ga_el.get(qn("w:val")) or 0))
++                except ValueError:
++                    grid_after = 0
 +
          cells_out: list[TableCell] = []
          for tc in tr.findall(qn("w:tc")):
@@ -1355,7 +2583,7 @@ index 5bb83b1..ef70f82 100644
              if tcpr is not None:
                  gs_el = tcpr.find(qn("w:gridSpan"))
                  if gs_el is not None:
-@@ -506,7 +737,23 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
+@@ -506,7 +839,23 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
                  if shd_el is not None:
                      fill = shd_el.get(qn("w:fill"))
                      if fill and fill.lower() not in ("auto", ""):
@@ -1369,7 +2597,7 @@ index 5bb83b1..ef70f82 100644
 +                cb_el = tcpr.find(qn("w:tcBorders"))
 +                if cb_el is not None:
 +                    cell_borders, _, _ = _parse_borders_el(cb_el)
-+                cell_width_pt = _parse_tc_width_pt(tcpr)
++                cell_width_pt = _parse_tc_width_pt(tcpr, ref_width_pt=ref_w)
 +                cmar_el = tcpr.find(qn("w:tcMar"))
 +                if cmar_el is not None:
 +                    ct, cb, cl, cr = _parse_margins(cmar_el)
@@ -1380,7 +2608,7 @@ index 5bb83b1..ef70f82 100644
  
              blocks: list[Block] = []
              if not is_continuation:
-@@ -517,12 +764,38 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
+@@ -517,12 +866,51 @@ def _parse_table(table: DocxTable, ctx: _Ctx) -> Table:
                      ctx.warnings.append(f"Cellule de tableau illisible ignorée : {exc}")
  
              cells_out.append(TableCell(
@@ -1399,19 +2627,29 @@ index 5bb83b1..ef70f82 100644
 +                padding_right_pt=pad_right,
              ))
 -        rows_out.append(TableRow(cells=cells_out))
--
++        rows_out.append(TableRow(
++            cells=cells_out,
++            height_pt=row_height_pt,
++            is_header=is_header,
++            height_rule=height_rule,
++            grid_before=grid_before,
++            grid_after=grid_after,
++        ))
+ 
 -    return Table(rows=rows_out, col_widths_pt=col_widths_pt)
-+        rows_out.append(TableRow(cells=cells_out, height_pt=row_height_pt, is_header=is_header))
-+
 +    if not col_widths_pt and rows_out:
-+        first_row = rows_out[0]
-+        for cell in first_row.cells:
++        # Выбираем строку с наибольшим числом отдельных ячеек для оценки ширин
++        best_row = max(rows_out, key=lambda r: len(r.cells))
++        for cell in best_row.cells:
 +            w_each = (
 +                (cell.width_pt / cell.col_span)
 +                if (cell.width_pt and cell.width_pt > 0)
 +                else 72.0
 +            )
 +            col_widths_pt.extend([w_each] * cell.col_span)
++
++    if not tbl_width_pt and col_widths_pt:
++        tbl_width_pt = sum(col_widths_pt)
 +
 +    return Table(
 +        rows=rows_out,
@@ -1420,12 +2658,14 @@ index 5bb83b1..ef70f82 100644
 +        inside_h=tbl_ih,
 +        inside_v=tbl_iv,
 +        default_shading_hex=tbl_shd,
++        width_pt=tbl_width_pt,
++        indent_left_pt=tbl_indent_pt,
 +    )
  
  
  # --------------------------------------------------------------------------
 diff --git a/colibri_converter/render/worker.py b/colibri_converter/render/worker.py
-index 10163bd..d593615 100644
+index 10163bd..cc7ee70 100644
 --- a/colibri_converter/render/worker.py
 +++ b/colibri_converter/render/worker.py
 @@ -1,11 +1,8 @@
@@ -1489,7 +2729,7 @@ index 10163bd..d593615 100644
          )
      except WorkerFailed as exc:
          if exc.kind == "timeout":
-@@ -48,13 +67,31 @@ def render_docx_isolated(src: Path, dst: Path, *, pdfa: bool, timeout: int) -> l
+@@ -48,13 +67,94 @@ def render_docx_isolated(src: Path, dst: Path, *, pdfa: bool, timeout: int) -> l
          if exc.kind == "crash":
              raise RuntimeError(f"Échec du rendu (code {exc.detail}).") from None
          raise RuntimeError("Le rendu n'a produit aucun contenu exploitable.") from None
@@ -1530,23 +2770,86 @@ index 10163bd..d593615 100644
 +            raise RuntimeError(f"Сбой экспорта в Excel (код {exc.detail}).") from None
 +        raise RuntimeError("Экспорт в Excel не создал корректный файл.") from None
 +    return _read_warnings(warnings_path)
++
++
++def _worker_html(src: str, dst: str, warnings_path: str) -> None:
++    apply_worker_limits()
++    from . import html_writer
++
++    model = ooxml_parser.parse(Path(src))
++    html_writer.render(model, Path(dst))
++    Path(warnings_path).write_text(json.dumps(model.warnings), encoding="utf-8")
++
++
++def _worker_via_html(src: str, dst: str, warnings_path: str) -> None:
++    apply_worker_limits()
++    from . import html_writer
++
++    model = ooxml_parser.parse(Path(src))
++    html_path = Path(dst).with_suffix(".html")
++    try:
++        html_writer.render(model, html_path)
++        html_writer.html_to_xlsx(html_path, Path(dst), sheet_title=model.title or "Документ")
++    finally:
++        html_path.unlink(missing_ok=True)
++    Path(warnings_path).write_text(json.dumps(model.warnings), encoding="utf-8")
++
++
++def render_docx_to_html_isolated(src: Path, dst: Path, *, timeout: int = 120) -> list[str]:
++    """Экспортирует .docx в Office-совместимый HTML в изолированном процессе."""
++    warnings_path = dst.with_suffix(dst.suffix + ".warnings.json")
++    try:
++        run_isolated(
++            _worker_html,
++            (str(src), str(dst), str(warnings_path)),
++            timeout=timeout,
++            output_path=dst,
++        )
++    except WorkerFailed as exc:
++        if exc.kind == "timeout":
++            raise TimeoutError(f"Экспорт в HTML прерван после {timeout} с.") from None
++        if exc.kind == "crash":
++            raise RuntimeError(f"Сбой экспорта в HTML (код {exc.detail}).") from None
++        raise RuntimeError("Экспорт в HTML не создал корректный файл.") from None
++    return _read_warnings(warnings_path)
++
++
++def render_docx_to_xlsx_via_html_isolated(
++    src: Path, dst: Path, *, timeout: int = 120
++) -> list[str]:
++    """Конвертирует .docx -> HTML -> .xlsx в изолированном процессе (без MS Office)."""
++    warnings_path = dst.with_suffix(dst.suffix + ".warnings.json")
++    try:
++        run_isolated(
++            _worker_via_html,
++            (str(src), str(dst), str(warnings_path)),
++            timeout=timeout,
++            output_path=dst,
++        )
++    except WorkerFailed as exc:
++        if exc.kind == "timeout":
++            raise TimeoutError(f"Конвертация HTML → Excel прервана после {timeout} с.") from None
++        if exc.kind == "crash":
++            raise RuntimeError(f"Сбой конвертации HTML → Excel (код {exc.detail}).") from None
++        raise RuntimeError("Конвертация HTML → Excel не создала корректный файл.") from None
++    return _read_warnings(warnings_path)
 diff --git a/colibri_converter/render/xlsx_writer.py b/colibri_converter/render/xlsx_writer.py
 new file mode 100644
-index 0000000..894fae9
+index 0000000..401b4a6
 --- /dev/null
 +++ b/colibri_converter/render/xlsx_writer.py
-@@ -0,0 +1,693 @@
+@@ -0,0 +1,929 @@
 +"""Рендерер внутреннего DocModel в настоящий файл Excel (.xlsx) на openpyxl.
 +
-+Потребляет ту же модель (model.py), что и pdf_writer.py — поэтому не требует
-+ни промежуточного HTML, ни Microsoft Office, ни LibreOffice. Поддерживает:
-+  - ширину столбцов (w:tblGrid / w:tcW) и высоту строк (w:trHeight + авторасчёт);
-+  - горизонтальные (gridSpan) и вертикальные (vMerge) объединения ячеек;
-+  - границы ячеек и таблиц (tcBorders / tblBorders / insideH / insideV);
-+  - цвет заливки ячеек, шрифты, цвета текста, выделение, гиперссылки;
-+  - выравнивание по горизонтали и вертикали, перенос строк;
-+  - безопасную обработку формулоподобных строк (защита от CSV/Excel-инъекций);
-+  - распознавание чисел и процентов (без порчи ведущих нулей и длинных кодов).
++Потребляет ту же модель (model.py), что и pdf_writer.py, но сохраняет
++исходные имена шрифтов OOXML (original_font_name), строит единую X-сетку
++столбцов (в пунктах) для всех таблиц и не допускает слипания ячеек без границ:
++  - уважает gridBefore / gridAfter и tblInd;
++  - разбивает абзацы и широкие ячейки с табуляцией / 3+ пробелами по столбцам;
++  - сохраняет точные ширины столбцов (customWidth) и высоты строк (customHeight,
++    режимы exact / atLeast);
++  - сохраняет горизонтальные и вертикальные объединения, границы, заливки,
++    шрифты, цвета, выравнивание, гиперссылки, числа и защиту от формул.
 +"""
 +
 +from __future__ import annotations
@@ -1583,13 +2886,15 @@ index 0000000..894fae9
 +_DEFAULT_FONT_NAME = "Calibri"
 +_DEFAULT_FONT_SIZE = 11.0
 +_DEFAULT_COL_WIDTH_PT = 72.0
-+_MIN_COL_WIDTH_XL = 4.0
-+_MAX_COL_WIDTH_XL = 120.0
++_MIN_COL_WIDTH_XL = 3.0
++_MAX_COL_WIDTH_XL = 150.0
 +_MIN_ROW_HEIGHT_PT = 15.0
 +_MAX_ROW_HEIGHT_PT = 409.0  # жёсткий предел Excel
++_EDGE_SNAP_PT = 4.0
 +
 +_SAFE_LINK_PREFIXES = ("http://", "https://", "mailto:", "#")
 +_SHEET_BAD_CHARS = re.compile(r"[\\/*?:\[\]]")
++_MULTISPACE_SPLIT_RE = re.compile(r"[ \u00a0]{3,}")
 +
 +_DOUBLE_STYLES = {"double"}
 +_DASHED_STYLES = {"dashed", "dashSmallGap", "dashDotStroked"}
@@ -1610,7 +2915,9 @@ index 0000000..894fae9
 +    "bottom": "bottom",
 +}
 +
-+_NUMBER_RE = re.compile(r"^([+-])?(\d+(?:[\s\u00a0\u202f]\d{3})*)(?:([.,])(\d+))?\s*(%)?$")
++_NUMBER_RE = re.compile(
++    r"^([+-])?(\d+(?:[\s\u00a0\u202f]\d{3})*)(?:([.,])(\d+))?\s*(%)?$"
++)
 +_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 +_HEX6_CHARS = frozenset("0123456789abcdefABCDEF")
 +
@@ -1629,12 +2936,18 @@ index 0000000..894fae9
 +    return None
 +
 +
++def _eff_font_name(r: Run) -> str:
++    """Возвращает исходное имя шрифта OOXML (не подстановку для ReportLab)."""
++    return (r.original_font_name or r.font_name or _DEFAULT_FONT_NAME).strip()
++
++
 +def _pt_to_xl_width(width_pt: float) -> float:
 +    """Переводит ширину столбца из пунктов (pt) в единицы ширины Excel."""
 +    if width_pt <= 0:
 +        return _MIN_COL_WIDTH_XL
-+    # При стандартном шрифте Calibri 11 pt: ~1 знак ≈ 5.1–5.3 pt + отступы
-+    est = width_pt * 0.195 + 0.7
++    # При Calibri 11pt (96 DPI): 1 pt = 4/3 px, 1 символ Excel ≈ 7 px + ~5 px отступ
++    px = width_pt * (96.0 / 72.0)
++    est = (px + 5.0) / 7.0
 +    return round(max(_MIN_COL_WIDTH_XL, min(_MAX_COL_WIDTH_XL, est)), 2)
 +
 +
@@ -1719,7 +3032,6 @@ index 0000000..894fae9
 +        if isinstance(block, Paragraph):
 +            paras.append(block)
 +        elif isinstance(block, Table):
-+            # Вложенная таблица: аккуратно разворачиваем строки в текст ячейки
 +            for row in block.rows:
 +                row_texts: list[str] = []
 +                for sub_cell in row.cells:
@@ -1749,22 +3061,20 @@ index 0000000..894fae9
 +
 +
 +def _extract_runs(paras: list[Paragraph]) -> tuple[str, list[Run], str | None]:
-+    """Собирает плоский текст, список Run с учётом переносов и первую безопасную ссылку."""
 +    flat_runs: list[Run] = []
 +    first_link: str | None = None
 +    for p_idx, para in enumerate(paras):
 +        if p_idx > 0:
 +            flat_runs.append(Run(text="\n"))
 +        if para.list_info is not None:
-+            marker_template = next((it for it in para.items if isinstance(it, Run)), None)
++            tpl = next((it for it in para.items if isinstance(it, Run)), None)
 +            flat_runs.append(
 +                Run(
 +                    text=f"{para.list_info.marker_text} ",
-+                    font_name=marker_template.font_name if marker_template else _DEFAULT_FONT_NAME,
-+                    font_size_pt=(
-+                        marker_template.font_size_pt if marker_template else _DEFAULT_FONT_SIZE
-+                    ),
-+                    color_hex=marker_template.color_hex if marker_template else None,
++                    font_name=tpl.font_name if tpl else _DEFAULT_FONT_NAME,
++                    original_font_name=_eff_font_name(tpl) if tpl else _DEFAULT_FONT_NAME,
++                    font_size_pt=tpl.font_size_pt if tpl else _DEFAULT_FONT_SIZE,
++                    color_hex=tpl.color_hex if tpl else None,
 +                )
 +            )
 +        for item in para.items:
@@ -1783,7 +3093,7 @@ index 0000000..894fae9
 +
 +def _run_style_key(r: Run) -> tuple:
 +    return (
-+        r.font_name or _DEFAULT_FONT_NAME,
++        _eff_font_name(r),
 +        round(r.font_size_pt or _DEFAULT_FONT_SIZE, 1),
 +        bool(r.bold),
 +        bool(r.italic),
@@ -1809,7 +3119,7 @@ index 0000000..894fae9
 +def _make_font(r: Run) -> Font:
 +    color_hex = _clean_hex(r.color_hex)
 +    return Font(
-+        name=r.font_name or _DEFAULT_FONT_NAME,
++        name=_eff_font_name(r),
 +        size=round(r.font_size_pt or _DEFAULT_FONT_SIZE, 1),
 +        bold=bool(r.bold),
 +        italic=bool(r.italic),
@@ -1829,8 +3139,9 @@ index 0000000..894fae9
 +    rt = CellRichText()
 +    for r in non_empty:
 +        color_hex = _clean_hex(r.color_hex)
++        txt = r.text.replace("\t", "    ")
 +        inl = InlineFont(
-+            rFont=r.font_name or _DEFAULT_FONT_NAME,
++            rFont=_eff_font_name(r),
 +            sz=round(r.font_size_pt or _DEFAULT_FONT_SIZE, 1),
 +            b=bool(r.bold),
 +            i=bool(r.italic),
@@ -1838,27 +3149,24 @@ index 0000000..894fae9
 +            strike=bool(r.strike),
 +            color=Color(rgb=f"FF{color_hex}") if color_hex else None,
 +        )
-+        rt.append(TextBlock(inl, r.text))
++        rt.append(TextBlock(inl, txt))
 +    return rt
 +
 +
 +def _parse_numeric(text: str) -> tuple[int | float | None, str | None]:
-+    """Безопасно распознаёт числа и проценты, не портя коды и ведущие нули."""
 +    stripped = text.strip()
 +    if not stripped or "\n" in stripped:
 +        return None, None
 +    match = _NUMBER_RE.match(stripped)
 +    if not match:
 +        return None, None
-+    sign, int_part, sep, frac_part, pct = match.groups()
++    sign, int_part, _sep, frac_part, pct = match.groups()
 +    has_sep = any(ch in int_part for ch in (" ", "\u00a0", "\u202f"))
 +    digits_int = re.sub(r"[\s\u00a0\u202f]", "", int_part)
-+    # Коды с ведущим нулём (00123) и длинные идентификаторы (>15 знаков) оставляем текстом
 +    if len(digits_int) > 1 and digits_int.startswith("0"):
 +        return None, None
 +    if len(digits_int) + len(frac_part or "") > 15:
 +        return None, None
-+    # Телефоны / коды с ведущим «+» без разделителя тысяч оставляем строкой
 +    if sign == "+" and not has_sep and not frac_part and not pct:
 +        return None, None
 +
@@ -1888,15 +3196,11 @@ index 0000000..894fae9
 +    if not text:
 +        return _MIN_ROW_HEIGHT_PT
 +    usable_width = max(18.0, col_width_pt - 6.0)
-+    # Средняя ширина символа ~0.52 от кегля шрифта
-+    chars_per_line = max(4, int(usable_width / max(4.0, font_size_pt * 0.52)))
++    chars_per_line = max(4, int(usable_width / max(4.0, font_size_pt * 0.54)))
 +    total_lines = 0
 +    for line in text.split("\n"):
-+        if not line:
-+            total_lines += 1
-+        else:
-+            total_lines += max(1, math.ceil(len(line) / chars_per_line))
-+    height = total_lines * (font_size_pt * 1.38) + 5.0
++        total_lines += 1 if not line else max(1, math.ceil(len(line) / chars_per_line))
++    height = total_lines * (font_size_pt * 1.42) + 5.0
 +    return round(max(_MIN_ROW_HEIGHT_PT, min(_MAX_ROW_HEIGHT_PT, height)), 1)
 +
 +
@@ -1927,37 +3231,35 @@ index 0000000..894fae9
 +    )
 +
 +
-+def _write_cell_value(
-+    xl_cell,
-+    text: str,
-+    runs: list[Run],
-+    link: str | None,
-+) -> None:
-+    num_val, num_fmt = _parse_numeric(text)
++def _write_cell_value(xl_cell, text: str, runs: list[Run], link: str | None) -> None:
++    clean_text = text.replace("\t", "    ")
++    num_val, num_fmt = _parse_numeric(clean_text)
 +    if num_val is not None:
 +        xl_cell.value = num_val
 +        if num_fmt:
 +            xl_cell.number_format = num_fmt
-+    elif text and text[0] in _FORMULA_PREFIXES:
-+        # Защита от инъекции формул: строка сохраняется строго как текст
-+        xl_cell.value = text
++    elif clean_text and clean_text[0] in _FORMULA_PREFIXES:
++        xl_cell.value = clean_text
 +        xl_cell.data_type = "s"
 +        xl_cell.number_format = "@"
 +    else:
 +        rich = _make_rich_text(runs)
-+        xl_cell.value = rich if rich is not None else text
++        xl_cell.value = rich if rich is not None else clean_text
 +
-+    if link and text.strip():
++    if link and clean_text.strip():
 +        xl_cell.hyperlink = link
 +
 +
 +# --------------------------------------------------------------------------
-+# Запись таблиц и абзацев
++# Единая X-сетка столбцов (предотвращает сжатие и слипание)
 +# --------------------------------------------------------------------------
 +
 +
 +def _table_grid_info(table: Table) -> tuple[int, list[float]]:
-+    max_cols = max((sum(c.col_span for c in row.cells) for row in table.rows), default=0)
++    max_cols = max(
++        (r.grid_before + sum(c.col_span for c in r.cells) + r.grid_after for r in table.rows),
++        default=0,
++    )
 +    col_count = max(max_cols, len(table.col_widths_pt), 1)
 +    widths = list(table.col_widths_pt)
 +    if len(widths) < col_count:
@@ -1965,36 +3267,149 @@ index 0000000..894fae9
 +    return col_count, widths[:col_count]
 +
 +
++def _table_edges_pt(table: Table) -> list[float]:
++    _, widths = _table_grid_info(table)
++    x = max(0.0, table.indent_left_pt or 0.0)
++    edges = [x]
++    for w in widths:
++        x += max(12.0, w)
++        edges.append(x)
++    return edges
++
++
++def _snap_edge_list(raw_edges: list[float], tol: float = _EDGE_SNAP_PT) -> list[float]:
++    if not raw_edges:
++        return [0.0, 480.0]
++    ordered = sorted(raw_edges)
++    snapped = [ordered[0]]
++    for val in ordered[1:]:
++        if val - snapped[-1] > tol:
++            snapped.append(val)
++    if len(snapped) < 2:
++        snapped.append(snapped[0] + 480.0)
++    return snapped
++
++
++def _build_unified_edges(tables: list[Table], paragraphs: list[Paragraph]) -> list[float]:
++    if len(tables) == 1:
++        return _table_edges_pt(tables[0])
++    raw: list[float] = [0.0]
++    for tbl in tables:
++        raw.extend(_table_edges_pt(tbl))
++    for p in paragraphs:
++        if p.tab_stops_pt and "\t" in _paragraph_plain_text(p):
++            raw.extend(p.tab_stops_pt)
++    if len(raw) == 1:
++        raw.append(480.0)
++    return _snap_edge_list(raw)
++
++
++def _edge_to_col_idx(edges: list[float], x_pt: float) -> int:
++    """Возвращает 0-индекс ближайшей вертикальной границы к X."""
++    best = 0
++    best_dist = abs(edges[0] - x_pt)
++    for idx, edge in enumerate(edges[1:], start=1):
++        dist = abs(edge - x_pt)
++        if dist < best_dist:
++            best_dist = dist
++            best = idx
++    return best
++
++
++def _map_span_to_xl_cols(
++    edges: list[float],
++    x_start: float,
++    x_end: float,
++) -> tuple[int, int]:
++    """Превращает диапазон [x_start, x_end] в 1-индексированные колонки Excel."""
++    c1 = min(_edge_to_col_idx(edges, x_start), len(edges) - 2)
++    c2 = _edge_to_col_idx(edges, x_end) - 1
++    if c2 < c1:
++        c2 = c1
++    c2 = min(c2, len(edges) - 2)
++    return c1 + 1, c2 + 1
++
++
++def _split_runs_by_delimiter(runs: list[Run], mode: str = "tab") -> list[list[Run]]:
++    """Разбивает поток Run по '\\t' или по 3+ пробелам, сохраняя стили."""
++    segments: list[list[Run]] = [[]]
++    for r in runs:
++        if not r.text:
++            continue
++        parts = (
++            r.text.split("\t")
++            if mode == "tab"
++            else _MULTISPACE_SPLIT_RE.split(r.text)
++        )
++        for idx, part in enumerate(parts):
++            if idx > 0:
++                segments.append([])
++            if part:
++                segments[-1].append(
++                    Run(
++                        text=part,
++                        bold=r.bold,
++                        italic=r.italic,
++                        underline=r.underline,
++                        strike=r.strike,
++                        superscript=r.superscript,
++                        subscript=r.subscript,
++                        font_name=r.font_name,
++                        original_font_name=r.original_font_name,
++                        font_size_pt=r.font_size_pt,
++                        color_hex=r.color_hex,
++                        highlight_hex=r.highlight_hex,
++                        hyperlink_url=r.hyperlink_url,
++                    )
++                )
++    return segments
++
++
++def _split_paragraph_cells(para: Paragraph) -> tuple[list[list[Run]], bool]:
++    """Возвращает (сегменты_ячеек, было_разбиение) для абзаца вне таблицы."""
++    text, runs, _ = _extract_runs([para])
++    if "\n" in text:
++        return [runs], False
++    if "\t" in text:
++        segs = _split_runs_by_delimiter(runs, mode="tab")
++        if len(segs) >= 2:
++            return segs, True
++    if _MULTISPACE_SPLIT_RE.search(text):
++        segs = _split_runs_by_delimiter(runs, mode="spaces")
++        if len([s for s in segs if any(r.text.strip() for r in s)]) >= 2:
++            return segs, True
++    return [runs], False
++
++
++# --------------------------------------------------------------------------
++# Запись таблиц и абзацев
++# --------------------------------------------------------------------------
++
++
 +def _write_table_at(
 +    ws: Worksheet,
 +    table: Table,
 +    start_row: int,
-+    col_widths_acc: dict[int, float],
++    edges: list[float],
 +) -> int:
-+    """Записывает таблицу начиная с `start_row`. Возвращает следующую свободную строку."""
 +    if not table.rows:
 +        return start_row
 +
 +    col_count, widths = _table_grid_info(table)
++    local_edges = _table_edges_pt(table)
 +    row_count = len(table.rows)
-+    for c_idx, w_pt in enumerate(widths, start=1):
-+        prev = col_widths_acc.get(c_idx, 0.0)
-+        if w_pt > prev:
-+            col_widths_acc[c_idx] = w_pt
 +
-+    # 1) Собираем сетку ячеек и диапазоны вертикальных объединений
-+    #    placed[(r, c_start)] = (cell, c_span, r_span)
 +    grid_owner: dict[tuple[int, int], tuple[int, int]] = {}
 +    placed_spans: dict[tuple[int, int], tuple[TableCell, int, int]] = {}
 +
 +    for r_idx, row in enumerate(table.rows):
-+        c_idx = 0
++        c_idx = max(0, row.grid_before)
 +        for cell in row.cells:
 +            span = max(1, cell.col_span)
 +            if cell.is_merge_continuation:
 +                owner = grid_owner.get((r_idx - 1, c_idx))
 +                if owner is not None:
-+                    o_r, o_c = owner
++                    o_r, _ = owner
 +                    o_cell, o_cs, o_rs = placed_spans[owner]
 +                    placed_spans[owner] = (o_cell, o_cs, max(o_rs, r_idx - o_r + 1))
 +                    for cc in range(c_idx, c_idx + span):
@@ -2007,19 +3422,52 @@ index 0000000..894fae9
 +                grid_owner[(r_idx, cc)] = owner
 +            c_idx += span
 +
-+    # 2) Записываем значения, стили, границы и выполняем merge_cells
 +    row_est_heights: dict[int, float] = {}
 +    for (r_idx, c_idx), (cell, c_span, r_span) in placed_spans.items():
 +        xl_r1 = start_row + r_idx
-+        xl_c1 = c_idx + 1
 +        xl_r2 = xl_r1 + r_span - 1
-+        xl_c2 = xl_c1 + c_span - 1
++
++        x_start = local_edges[min(c_idx, len(local_edges) - 1)]
++        x_end = local_edges[min(c_idx + c_span, len(local_edges) - 1)]
++        xl_c1, xl_c2 = _map_span_to_xl_cols(edges, x_start, x_end)
 +
 +        paras = _flatten_paragraphs(cell.blocks)
 +        text, runs, link = _extract_runs(paras)
 +        dom_run = _dominant_run(runs)
 +
-+        # Заливка: приоритет ячейки -> стиля таблицы -> подсветки текста
++        # Если широкая ячейка без границ содержит табуляции — распределяем по подколонкам
++        sub_cols = xl_c2 - xl_c1 + 1
++        if sub_cols >= 2 and r_span == 1 and "\t" in text and "\n" not in text:
++            tab_segs = _split_runs_by_delimiter(runs, mode="tab")
++            if len(tab_segs) >= 2:
++                fill_hex = _clean_hex(cell.shading_hex) or _clean_hex(table.default_shading_hex)
++                fill = (
++                    PatternFill("solid", start_color=fill_hex, end_color=fill_hex)
++                    if fill_hex
++                    else None
++                )
++                for offset, seg_runs in enumerate(tab_segs):
++                    target_c = min(xl_c1 + offset, xl_c2)
++                    seg_txt = "".join(r.text for r in seg_runs)
++                    seg_dom = _dominant_run(seg_runs) if seg_runs else dom_run
++                    tcell = ws.cell(row=xl_r1, column=target_c)
++                    _write_cell_value(tcell, seg_txt, seg_runs, link if offset == 0 else None)
++                    tcell.font = _make_font(seg_dom)
++                    tcell.alignment = Alignment(
++                        horizontal="left",
++                        vertical=_VALIGN_MAP.get(cell.v_align or "", "center"),
++                        wrap_text=True,
++                    )
++                    if fill is not None:
++                        tcell.fill = fill
++                for cc in range(xl_c1, xl_c2 + 1):
++                    ws.cell(row=xl_r1, column=cc).border = _resolve_cell_borders(
++                        table, cell, r_idx, c_idx, c_idx + c_span - 1, row_count, col_count
++                    )
++                est_h = _estimate_row_height_pt(text, x_end - x_start, dom_run.font_size_pt or 11.0)
++                row_est_heights[r_idx] = max(row_est_heights.get(r_idx, _MIN_ROW_HEIGHT_PT), est_h)
++                continue
++
 +        fill_hex = _clean_hex(cell.shading_hex) or _clean_hex(table.default_shading_hex)
 +        if not fill_hex:
 +            hl = _clean_hex(dom_run.highlight_hex)
@@ -2027,12 +3475,22 @@ index 0000000..894fae9
 +                fill_hex = hl
 +        fill = PatternFill("solid", start_color=fill_hex, end_color=fill_hex) if fill_hex else None
 +
-+        # Выравнивание
-+        h_align = _ALIGN_MAP.get(paras[0].alignment, "left") if paras else "left"
++        first_non_empty = next(
++            (p for p in paras if _paragraph_plain_text(p).strip()), paras[0] if paras else None
++        )
++        h_align = _ALIGN_MAP.get(first_non_empty.alignment, "left") if first_non_empty else "left"
 +        v_align = _VALIGN_MAP.get(cell.v_align or "", "center")
-+        alignment = Alignment(horizontal=h_align, vertical=v_align, wrap_text=True)
++        indent_lvl = 0
++        if first_non_empty and first_non_empty.indent_left_pt > 6.0 and h_align == "left":
++            indent_lvl = min(15, max(0, int(round(first_non_empty.indent_left_pt / 14.0))))
 +
-+        # Шрифт
++        alignment = Alignment(
++            horizontal=h_align,
++            vertical=v_align,
++            wrap_text=True,
++            indent=indent_lvl,
++        )
++
 +        font = _make_font(dom_run)
 +        if link:
 +            font = Font(
@@ -2052,7 +3510,6 @@ index 0000000..894fae9
 +        if fill is not None:
 +            top_left.fill = fill
 +
-+        # Границы и заливка на ВСЕ ячейки объединённого диапазона
 +        for rr in range(xl_r1, xl_r2 + 1):
 +            for cc in range(xl_c1, xl_c2 + 1):
 +                target = ws.cell(row=rr, column=cc)
@@ -2062,8 +3519,8 @@ index 0000000..894fae9
 +                    table,
 +                    cell,
 +                    rr - start_row,
-+                    cc - 1,
-+                    cc - 1,
++                    c_idx if cc == xl_c1 else min(c_idx + 1, col_count - 1),
++                    c_idx + c_span - 1 if cc == xl_c2 else max(c_idx, c_idx + c_span - 2),
 +                    row_count,
 +                    col_count,
 +                )
@@ -2076,23 +3533,26 @@ index 0000000..894fae9
 +                end_column=xl_c2,
 +            )
 +
-+        # Расчёт высоты строки (только для однострочных или по доле на каждую строку)
-+        span_width_pt = sum(widths[c_idx : c_idx + c_span])
++        span_width_pt = max(18.0, sum(widths[c_idx : c_idx + c_span]))
 +        est_h = _estimate_row_height_pt(text, span_width_pt, dom_run.font_size_pt or 11.0)
 +        per_row = est_h / r_span
 +        for rr in range(r_idx, r_idx + r_span):
 +            row_est_heights[rr] = max(row_est_heights.get(rr, _MIN_ROW_HEIGHT_PT), per_row)
 +
-+    # 3) Проставляем высоты строк (explicit w:trHeight имеет приоритет)
 +    for r_idx, row in enumerate(table.rows):
 +        xl_r = start_row + r_idx
 +        est = row_est_heights.get(r_idx, _MIN_ROW_HEIGHT_PT)
++        dim = ws.row_dimensions[xl_r]
 +        if row.height_pt and row.height_pt > 0:
-+            ws.row_dimensions[xl_r].height = round(
-+                min(_MAX_ROW_HEIGHT_PT, max(row.height_pt, est * 0.9)), 1
-+            )
++            if (row.height_rule or "").lower() == "exact":
++                dim.height = round(
++                    min(_MAX_ROW_HEIGHT_PT, max(_MIN_ROW_HEIGHT_PT, row.height_pt)), 1
++                )
++            else:
++                dim.height = round(min(_MAX_ROW_HEIGHT_PT, max(row.height_pt, est)), 1)
 +        else:
-+            ws.row_dimensions[xl_r].height = est
++            dim.height = est
++        dim.customHeight = True
 +
 +    return start_row + row_count
 +
@@ -2101,49 +3561,126 @@ index 0000000..894fae9
 +    ws: Worksheet,
 +    para: Paragraph,
 +    row_num: int,
-+    span_cols: int,
-+    total_width_pt: float,
++    edges: list[float],
 +) -> bool:
-+    text, runs, link = _extract_runs([para])
-+    if not text.strip():
++    full_text, _, link = _extract_runs([para])
++    if not full_text.strip():
 +        return False
++
++    num_cols = max(1, len(edges) - 1)
++    total_w = max(120.0, edges[-1] - edges[0]) if len(edges) >= 2 else 480.0
++    segments, was_split = _split_paragraph_cells(para)
++
++    if was_split and len(segments) >= 2:
++        max_h = _MIN_ROW_HEIGHT_PT
++        used_cols: set[int] = set()
++        for seg_idx, seg_runs in enumerate(segments):
++            seg_txt = "".join(r.text for r in seg_runs).strip()
++            if not seg_txt:
++                continue
++            # Если есть табуляции с позициями — ставим в ближайшую колонку по X
++            if seg_idx > 0 and para.tab_stops_pt and seg_idx - 1 < len(para.tab_stops_pt):
++                col = _edge_to_col_idx(edges, para.tab_stops_pt[seg_idx - 1]) + 1
++                col = min(max(1, col), num_cols)
++            else:
++                col = min(seg_idx + 1, num_cols)
++            while col in used_cols and col < num_cols:
++                col += 1
++            used_cols.add(col)
++
++            dom = _dominant_run(seg_runs)
++            cell = ws.cell(row=row_num, column=col)
++            _write_cell_value(cell, seg_txt, seg_runs, link if seg_idx == 0 else None)
++            cell.font = _make_font(dom)
++            cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
++            hl = _clean_hex(dom.highlight_hex)
++            if hl:
++                cell.fill = PatternFill("solid", start_color=hl, end_color=hl)
++            col_w = (
++                edges[col] - edges[col - 1]
++                if col < len(edges)
++                else _DEFAULT_COL_WIDTH_PT
++            )
++            max_h = max(max_h, _estimate_row_height_pt(seg_txt, col_w, dom.font_size_pt or 11.0))
++
++        dim = ws.row_dimensions[row_num]
++        dim.height = max_h
++        dim.customHeight = True
++        return True
++
++    runs = segments[0]
 +    dom_run = _dominant_run(runs)
-+    cell = ws.cell(row=row_num, column=1)
-+    _write_cell_value(cell, text, runs, link)
++    # Уважение отступа слева: сдвигаем в колонку, если задан большой отступ
++    start_col = 1
++    indent_lvl = 0
++    if para.indent_left_pt > 24.0 and num_cols > 1 and para.alignment == "left":
++        candidate_col = _edge_to_col_idx(edges, para.indent_left_pt) + 1
++        start_col = min(max(1, candidate_col), num_cols)
++    elif para.indent_left_pt > 6.0 and para.alignment == "left":
++        indent_lvl = min(15, max(0, int(round(para.indent_left_pt / 14.0))))
++
++    cell = ws.cell(row=row_num, column=start_col)
++    _write_cell_value(cell, full_text, runs, link)
 +    cell.font = _make_font(dom_run)
 +    cell.alignment = Alignment(
 +        horizontal=_ALIGN_MAP.get(para.alignment, "left"),
 +        vertical="center",
 +        wrap_text=True,
++        indent=indent_lvl,
 +    )
 +    hl = _clean_hex(dom_run.highlight_hex)
 +    if hl:
 +        cell.fill = PatternFill("solid", start_color=hl, end_color=hl)
-+    if span_cols > 1:
-+        ws.merge_cells(start_row=row_num, start_column=1, end_row=row_num, end_column=span_cols)
-+    ws.row_dimensions[row_num].height = _estimate_row_height_pt(
-+        text, total_width_pt, dom_run.font_size_pt or 11.0
-+    )
++    if num_cols > start_col:
++        ws.merge_cells(
++            start_row=row_num,
++            start_column=start_col,
++            end_row=row_num,
++            end_column=num_cols,
++        )
++    dim = ws.row_dimensions[row_num]
++    dim.height = _estimate_row_height_pt(full_text, total_w, dom_run.font_size_pt or 11.0)
++    dim.customHeight = True
 +    return True
 +
 +
-+def _apply_column_widths(ws: Worksheet, col_widths_acc: dict[int, float]) -> None:
-+    for c_idx, w_pt in col_widths_acc.items():
-+        ws.column_dimensions[get_column_letter(c_idx)].width = _pt_to_xl_width(w_pt)
++def _apply_column_widths_from_edges(ws: Worksheet, edges: list[float]) -> None:
++    if len(edges) < 2:
++        return
++    for idx in range(len(edges) - 1):
++        width_pt = max(14.0, edges[idx + 1] - edges[idx])
++        dim = ws.column_dimensions[get_column_letter(idx + 1)]
++        dim.width = _pt_to_xl_width(width_pt)
++        dim.customWidth = True
 +
 +
-+def _table_count_and_max_cols(model: DocModel) -> tuple[int, int, float]:
-+    table_count = 0
-+    max_cols = 1
-+    max_total_w = 450.0
++def _collect_tables_and_paras(model: DocModel) -> tuple[list[Table], list[Paragraph]]:
++    tables: list[Table] = []
++    paras: list[Paragraph] = []
 +    for sec in model.sections:
 +        for block in sec.blocks:
 +            if isinstance(block, Table) and block.rows:
-+                table_count += 1
-+                c_count, widths = _table_grid_info(block)
-+                max_cols = max(max_cols, c_count)
-+                max_total_w = max(max_total_w, sum(widths))
-+    return table_count, max_cols, max_total_w
++                tables.append(block)
++            elif isinstance(block, Paragraph):
++                paras.append(block)
++    return tables, paras
++
++
++def _max_split_cols(paras: list[Paragraph]) -> int:
++    best = 1
++    for p in paras:
++        segs, was_split = _split_paragraph_cells(p)
++        if was_split:
++            best = max(best, len(segs))
++    return best
++
++
++def _ensure_min_edges(edges: list[float], min_cols: int) -> list[float]:
++    if len(edges) - 1 >= min_cols:
++        return edges
++    total = max(480.0, edges[-1] - edges[0]) if len(edges) >= 2 else 480.0
++    step = total / min_cols
++    return [edges[0] + step * i for i in range(min_cols + 1)]
 +
 +
 +# --------------------------------------------------------------------------
@@ -2162,9 +3699,9 @@ index 0000000..894fae9
 +    if model.title:
 +        wb.properties.title = model.title
 +    used_names: set[str] = set()
-+    table_count, max_cols, max_total_w = _table_count_and_max_cols(model)
++    all_tables, all_paras = _collect_tables_and_paras(model)
 +
-+    if sheet_per_table and table_count > 0:
++    if sheet_per_table and all_tables:
 +        first_sheet = True
 +        t_idx = 0
 +        leading_paras: list[Paragraph] = []
@@ -2182,50 +3719,52 @@ index 0000000..894fae9
 +                        first_sheet = False
 +                    else:
 +                        ws = wb.create_sheet(title=title)
++                    ws.sheet_format.defaultRowHeight = _MIN_ROW_HEIGHT_PT
 +                    _apply_page_setup(ws, model)
-+                    c_count, widths = _table_grid_info(block)
-+                    col_widths_acc: dict[int, float] = {}
++                    edges = _build_unified_edges([block], leading_paras)
++                    edges = _ensure_min_edges(edges, _max_split_cols(leading_paras))
 +                    row_cursor = 1
 +                    for p in leading_paras:
-+                        if _write_paragraph_row(ws, p, row_cursor, c_count, sum(widths)):
++                        if _write_paragraph_row(ws, p, row_cursor, edges):
 +                            row_cursor += 1
 +                    leading_paras.clear()
-+                    _write_table_at(ws, block, row_cursor, col_widths_acc)
-+                    _apply_column_widths(ws, col_widths_acc)
++                    _write_table_at(ws, block, row_cursor, edges)
++                    _apply_column_widths_from_edges(ws, edges)
 +                    if block.rows and block.rows[0].is_header:
 +                        ws.freeze_panes = ws.cell(row=row_cursor + 1, column=1)
 +        if leading_paras and not first_sheet:
 +            ws = wb.create_sheet(title=_sanitize_sheet_title("Текст", used_names))
++            ws.sheet_format.defaultRowHeight = _MIN_ROW_HEIGHT_PT
 +            _apply_page_setup(ws, model)
++            edges = _ensure_min_edges([0.0, 480.0], _max_split_cols(leading_paras))
 +            row_cursor = 1
 +            for p in leading_paras:
-+                if _write_paragraph_row(ws, p, row_cursor, 1, max_total_w):
++                if _write_paragraph_row(ws, p, row_cursor, edges):
 +                    row_cursor += 1
-+            ws.column_dimensions["A"].width = _pt_to_xl_width(max_total_w)
++            _apply_column_widths_from_edges(ws, edges)
 +    else:
 +        ws = wb.active
 +        ws.title = _sanitize_sheet_title(model.title or "Документ", used_names, fallback="Документ")
++        ws.sheet_format.defaultRowHeight = _MIN_ROW_HEIGHT_PT
 +        _apply_page_setup(ws, model)
-+        col_widths_acc = {}
++        edges = _build_unified_edges(all_tables, all_paras)
++        edges = _ensure_min_edges(edges, _max_split_cols(all_paras))
++
 +        row_cursor = 1
 +        wrote_any = False
-+
 +        for sec in model.sections:
 +            for block in sec.blocks:
 +                if isinstance(block, Paragraph):
-+                    if _write_paragraph_row(ws, block, row_cursor, max_cols, max_total_w):
++                    if _write_paragraph_row(ws, block, row_cursor, edges):
 +                        row_cursor += 1
 +                        wrote_any = True
 +                elif isinstance(block, Table) and block.rows:
 +                    if wrote_any and row_cursor > 1:
 +                        row_cursor += 1
-+                    row_cursor = _write_table_at(ws, block, row_cursor, col_widths_acc)
++                    row_cursor = _write_table_at(ws, block, row_cursor, edges)
 +                    wrote_any = True
 +
-+        if col_widths_acc:
-+            _apply_column_widths(ws, col_widths_acc)
-+        elif wrote_any:
-+            ws.column_dimensions["A"].width = _pt_to_xl_width(max_total_w)
++        _apply_column_widths_from_edges(ws, edges)
 +
 +    dst.parent.mkdir(parents=True, exist_ok=True)
 +    wb.save(str(dst))
@@ -2254,10 +3793,10 @@ index 5751175..ee0452e 100644
  # numpy est REQUIS : dépendance transitive de pdf2docx (PDF -> DOCX). Épinglé
  # à la dernière 1.26.x, la série la mieux éprouvée avec PyInstaller ; numpy 2.x
 diff --git a/tests/test_colibri_converter.py b/tests/test_colibri_converter.py
-index 5baf8a5..4c2c1d9 100644
+index 5baf8a5..7d184de 100644
 --- a/tests/test_colibri_converter.py
 +++ b/tests/test_colibri_converter.py
-@@ -685,3 +685,149 @@ def test_rendu_isole_timeout():
+@@ -685,3 +685,308 @@ def test_rendu_isole_timeout():
      with pytest.raises(WorkerFailed):
          run_isolated(_hang_forever, (1, 2), timeout=2)
      assert time.monotonic() - started < 30
@@ -2407,3 +3946,162 @@ index 5baf8a5..4c2c1d9 100644
 +    assert args.output_format == "xlsx"
 +    assert args.sheet_per_table is True
 +    assert args.ocr_lang == "rus+eng"
++
++
++def test_docx_to_xlsx_preserves_original_font_and_splits_borderless(tmp_path):
++    docx_mod = pytest.importorskip("docx")
++    openpyxl = pytest.importorskip("openpyxl")
++
++    d = docx_mod.Document()
++    p = d.add_paragraph()
++    r1 = p.add_run("Счёт №15")
++    r1.font.name = "Times New Roman"
++    r1.bold = True
++    p.add_run("\t")
++    r2 = p.add_run("24.12.2026")
++    r2.font.name = "Arial"
++    p.add_run("\t")
++    r3 = p.add_run("15 000,00")
++    r3.font.name = "Arial"
++
++    p2 = d.add_paragraph("Покупатель    ООО Ромашка    ИНН 7701234567")
++    for r in p2.runs:
++        r.font.name = "Times New Roman"
++
++    src = tmp_path / "borderless.docx"
++    d.save(src)
++
++    res = engine.docx_to_xlsx(src)
++    wb = openpyxl.load_workbook(res.output)
++    ws = wb.active
++
++    # Данные из строк без границ НЕ должны слипаться в колонке A
++    assert ws["A1"].value == "Счёт №15"
++    assert ws["B1"].value == "24.12.2026"
++    assert ws["C1"].value == pytest.approx(15000.0)
++    assert ws["A2"].value == "Покупатель"
++    assert ws["B2"].value == "ООО Ромашка"
++
++    # Исходное имя шрифта сохранено (не подменено на Liberation Serif/Sans)
++    assert ws["A1"].font.name == "Times New Roman"
++    assert ws["B1"].font.name == "Arial"
++    assert ws["A1"].font.bold is True
++
++
++def test_html_writer_roundtrip_to_xlsx(tmp_path):
++    openpyxl = pytest.importorskip("openpyxl")
++    from colibri_converter.render import html_writer
++    from colibri_converter.render.model import (
++        BorderSide,
++        CellBorders,
++        DocModel,
++        Paragraph,
++        Run,
++        Section,
++        Table,
++        TableCell,
++        TableRow,
++    )
++
++    tbl = Table(
++        col_widths_pt=[120.0, 200.0],
++        borders=CellBorders(
++            top=BorderSide("single", "222222", 1.0),
++            bottom=BorderSide("single", "222222", 1.0),
++            left=BorderSide("single", "222222", 1.0),
++            right=BorderSide("single", "222222", 1.0),
++        ),
++        rows=[
++            TableRow(
++                height_pt=24.0,
++                cells=[
++                    TableCell(
++                        shading_hex="1F4E78",
++                        blocks=[
++                            Paragraph(
++                                items=[
++                                    Run(
++                                        text="Заголовок",
++                                        bold=True,
++                                        original_font_name="Times New Roman",
++                                        font_size_pt=12.0,
++                                        color_hex="FFFFFF",
++                                    )
++                                ]
++                            )
++                        ],
++                    ),
++                    TableCell(
++                        blocks=[
++                            Paragraph(
++                                items=[
++                                    Run(
++                                        text="1 234,50",
++                                        original_font_name="Arial",
++                                        font_size_pt=10.5,
++                                    )
++                                ]
++                            )
++                        ],
++                    ),
++                ],
++            )
++        ],
++    )
++    model = DocModel(
++        title="HTML Тест",
++        sections=[
++            Section(
++                page_width_pt=595,
++                page_height_pt=842,
++                margin_top_pt=36,
++                margin_bottom_pt=36,
++                margin_left_pt=36,
++                margin_right_pt=36,
++                header_distance_pt=18,
++                footer_distance_pt=18,
++                header=None,
++                footer=None,
++                blocks=[tbl],
++            )
++        ],
++    )
++    html_file = tmp_path / "doc.html"
++    xlsx_file = tmp_path / "doc.xlsx"
++    html_writer.render(model, html_file)
++    assert html_file.is_file()
++    html_writer.html_to_xlsx(html_file, xlsx_file, sheet_title="HTML Тест")
++    assert xlsx_file.is_file()
++
++    wb = openpyxl.load_workbook(xlsx_file)
++    ws = wb.active
++    assert ws["A1"].value == "Заголовок"
++    assert ws["A1"].font.name == "Times New Roman"
++    assert ws["A1"].font.bold is True
++    assert ws["A1"].fill.start_color.rgb.endswith("1F4E78")
++    assert ws["B1"].value == pytest.approx(1234.5)
++    assert ws["B1"].font.name == "Arial"
++    assert ws.column_dimensions["B"].width > ws.column_dimensions["A"].width
++
++
++def test_cli_via_html_flag():
++    import colibri_converter.cli as cli_mod
++
++    parser = cli_mod.build_parser()
++    args = parser.parse_args(["--to", "xlsx", "--via-html", "demo.docx"])
++    assert args.output_format == "xlsx"
++    assert args.via_html is True
++
++
++def test_cli_xlsx_engine_choices():
++    import colibri_converter.cli as cli_mod
++
++    parser = cli_mod.build_parser()
++    for eng in ("builtin", "builtin_html", "office_html", "auto"):
++        args = parser.parse_args(["--to", "xlsx", "--xlsx-engine", eng, "demo.docx"])
++        assert args.xlsx_engine == eng
++    assert engine._resolve_xlsx_engine(None, False) == "builtin"
++    assert engine._resolve_xlsx_engine(None, True) == "auto"
++    assert engine._resolve_xlsx_engine("office_html", False) == "office_html"
++    with pytest.raises(ConversionError):
++        engine._resolve_xlsx_engine("unknown_engine", False)
